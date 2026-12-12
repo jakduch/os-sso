@@ -222,6 +222,7 @@ namespace OPNsense\Base;
 class ApiControllerBase
 {
     public object $request;
+    public object $response;
 }
 
 /**
@@ -233,6 +234,19 @@ class BaseModelMigration
 {
     public function run($model)
     {
+    }
+}
+
+namespace OPNsense\Auth;
+
+class AuthenticationFactory
+{
+    /** @var array<string, object> */
+    public static array $providers = [];
+
+    public function get($provider): ?object
+    {
+        return self::$providers[(string)$provider] ?? null;
     }
 }
 

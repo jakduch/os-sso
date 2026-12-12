@@ -388,7 +388,7 @@ class OidcController extends ApiControllerBase
                 "default-src 'none'; frame-ancestors " . (implode(' ', $protocol->frontChannelOrigins()) ?: "'none'")
             );
             $sid = $protocol->frontChannelSid($_GET);
-            $ended = SessionRegistry::destroyForSubject($protocol->getIssuer(), '', $sid);
+            $ended = SessionRegistry::destroyForSubject($protocol->getIssuer(), '', $sid, (string)$provider);
             syslog(LOG_NOTICE, sprintf(
                 'os-sso oidc: front-channel logout from %s ended %d session(s)',
                 (string)$provider,
