@@ -96,6 +96,12 @@ and functional but the firmware page labels it `misconfigured`. A locally suppli
 package continues to show `unknown-repository` (or `orphaned`) until the signed
 repository is configured; that label does not affect the plugin runtime.
 
+os-sso points **Lobby ▸ Logout** at its own logout endpoint, so the menu shows that item
+only to users with the *Lobby: Logout* privilege (`page-system-sso-logout`). Members of
+groups with *All pages* already have it, and installing or upgrading grants it to every
+group and user that holds core's `page-system-login-logout`. Add it to any group
+created afterwards whose members should see Logout, local or SSO.
+
 ## Firmware upgrades and removal
 
 The durable plugin configuration lives under `OPNsense/SSO` in `/conf/config.xml`.

@@ -36,10 +36,15 @@ every 10 minutes.
 ## Account binding
 
 An asserted identity binds only to an account os-sso owns or one with no usable local
-password - never to one with a real password, and never to a privileged account
-(`root`/system, `admins`) it did not create. A scrambled password is *not* ownership: that
+password - never to one with a real password, and never to a privileged account it did
+not create: `root`/system, `admins`, and any account holding - itself or through a group -
+a privilege that hands over the firewall (user, group and authentication-server
+management, configuration restore and history, firmware, shell access, `page-all`, and
+whatever OPNsense 26.7+ marks *unrestricted* in its ACL files). A scrambled password is *not* ownership: that
 is the WebGUI's own "no local login" checkbox, which LDAP-backed administrators wear.
-Email matching additionally requires a verified address.
+Email matching additionally requires a verified address. Neither a login nor SCIM creates
+an account or a group named like one of the operating system's own (`www`, `unbound`,
+`wheel`, `operator`...): syncing it would rewrite the system one.
 
 Display name and (verified) address are refreshed from the assertion on every login, on
 the accounts os-sso owns. Nothing else is: a shell is how an account gets SSH, `expires`
@@ -61,6 +66,25 @@ account a directory pre-provisioned and nobody has logged into yet is already sp
 It governs only a first-time match by username or verified email; the durable subject
 stamp resolves either way.
 
+A new account gets a uid nothing has pointed at: above every account, every group member
+and every os-sso record. Releases up to 2026.11.1 took it from `system/nextuid`, a counter
+OPNsense 26.x no longer keeps, and could hand out the uid of an existing local account
+([GHSA-wvvw-f723-h7ph](https://github.com/MaximeWewer/os-sso/security/advisories/GHSA-wvvw-f723-h7ph)).
+Two accounts on one uid share their group memberships, `admins` included, so os-sso
+refuses them - SSO login, SCIM, deprovisioning - and lists them in **SSO Diagnostics**
+(and the system log on upgrade). To separate them, note the groups each one should
+have, delete the account that should not hold that uid - usually the one os-sso created -
+and check the remaining account's groups again, since a delete can drop its uid from
+them. The next login or SCIM push recreates the deleted account with a uid of its own.
+
+What os-sso records about an account (ownership, IdP binding, SCIM reference) is kept
+against its uid *and* its uuid. OPNsense gives an account created by hand the lowest free
+uid, which can be a deleted SSO account's; up to 2026.11.2 that new account inherited the
+deleted one's record, so the IdP user behind it signed into the new account. Records now
+name their account, and a record left by a deleted one is ignored and dropped. On
+upgrade, an account recorded as created by SSO that has a local password is logged as
+one to check.
+
 ## Groups
 
 An OPNsense group carrying **any ACL privilege** only ever gains members through an
@@ -75,7 +99,8 @@ an escalation-equivalent group. Off, it is purely additive.
 OIDC validates `iss`/`sub`/`aud`/`azp`/`nonce`/`exp`/`iat`, requires the stable `sub` to
 be a non-empty OIDC identifier, binds `at_hash` to the access token and requires an
 asymmetric signature; SAML verifies the assertion signature and is replay-protected
-(single-use request id plus a consumed-assertion cache).
+(single-use request id plus a consumed-assertion cache, kept for as long as each
+assertion is valid).
 
 The authorization response must name the IdP the user was sent to (RFC 9207 `iss`, which
 closes the mix-up attack between providers), and a token declaring another kind in its
@@ -140,6 +165,7 @@ Managed SSO instances refuse native OpenVPN authentication tokens, as described 
 same principles as the login path. A provider may create groups only when explicitly
 allowed to, and those start with no privilege: what a group may do on the firewall stays
 an operator decision.
+
 
 ## Configuration transactions and revocation failures
 

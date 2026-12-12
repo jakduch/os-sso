@@ -41,6 +41,8 @@ class Config
         self::$instance = new self($root);
         self::$saves = 0;
         self::$reloads = 0;
+        self::$locked = false;
+        self::$lockedSaves = 0;
         Backend::$calls = [];
     }
 
@@ -49,30 +51,45 @@ class Config
         return $this->root;
     }
 
+    /** Whether the code under test holds core's config lock right now. */
+    public static bool $locked = false;
+    /** Saves made while it did. */
+    public static int $lockedSaves = 0;
+
     public function save()
     {
         self::$saves++;
+        if (self::$locked) {
+            self::$lockedSaves++;
+        }
+        self::$locked = false; // core's save() gives the flock up as it writes
         return true;
     }
 
     public static int $locks = 0;
     public static int $unlocks = 0;
 
-    public function lock()
+    public function forceReload()
+    {
+        self::$reloads++;
+        self::$locked = false; // closing the handle drops the flock
+    }
+
+    public function lock($reload = true)
     {
         self::$locks++;
+        self::$locked = true;
+        if ($reload) {
+            self::$reloads++;
+        }
         return $this;
     }
 
     public function unlock()
     {
         self::$unlocks++;
+        self::$locked = false;
         return $this;
-    }
-
-    public function forceReload()
-    {
-        self::$reloads++;
     }
 }
 
@@ -102,6 +119,9 @@ class Backend
             return '{"terminateCause":"os-sso revocation"}';
         }
         // The two actions whose output the caller inspects.
+        if ($action === 'sso vpn_inspect') {
+            return 'ok ' . (string)($params[2] ?? '');
+        }
         if (str_contains((string)$action, 'vpn_verdict')) {
             return 'ok ' . (string)($params[3] ?? '');
         }
@@ -202,7 +222,6 @@ namespace OPNsense\Base;
 class ApiControllerBase
 {
     public object $request;
-    public object $response;
 }
 
 /**
@@ -214,18 +233,6 @@ class BaseModelMigration
 {
     public function run($model)
     {
-    }
-}
-
-namespace OPNsense\Auth;
-
-class AuthenticationFactory
-{
-    public static array $providers = [];
-
-    public function get($provider): ?object
-    {
-        return self::$providers[(string)$provider] ?? null;
     }
 }
 

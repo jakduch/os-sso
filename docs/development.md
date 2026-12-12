@@ -9,7 +9,7 @@ against a Vagrant OPNsense VM with Authentik and Keycloak in Docker, driving rea
 ceremonies and a real OpenVPN client.
 
 ```sh
-php test/unit/run.php                                       # ~590 assertions, no setup
+php test/unit/run.php                                       # ~1,000 assertions, no setup
 cd test && vagrant up && (cd idp && ./up.sh)                # bring the lab up
 SSO_GUI_URL=https://192.168.60.10 test/e2e/run-all.sh       # ~175 checks, either IdP
 ```
@@ -24,9 +24,11 @@ strings. What that needs from this repository is that every user-facing string g
 makes checkable:
 
 ```sh
-sh tools/extract-strings.sh    # rewrites lang/os-sso.pot (needs gettext-tools)
+sh tools/extract-strings.sh    # rewrites lang/os-sso.pot (needs gettext-tools and python3)
 ```
 
 Anything user-facing that is missing from the template is a string somebody forgot to
-wrap. Model and form XML (field labels and help) is translated by the WebGUI renderer at
-display time and cannot be extracted by `xgettext` - core has the same gap.
+wrap. The XML files' text - form labels and help, menu entries, ACL names, model
+validation messages and options - is translated by the WebGUI at display time;
+`tools/xml-strings.py` stages it for `xgettext` the way opnsense/lang's collector does for
+core. CI fails when the committed template is missing a string.

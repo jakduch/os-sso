@@ -10,11 +10,6 @@ use OPNsense\SSO\Protocol\OidcProtocol;
 
 T::group('JAR by reference: the request object store');
 
-if (!stateDirUsable()) {
-    T::skip('request object storage and by-reference login', 'state directory unavailable');
-    return;
-}
-
 $id = RequestObjectStore::put('header.payload.signature');
 truthy(preg_match('/^[A-Za-z0-9_-]{43}$/', $id) === 1, 'the id is 256 random bits, URL-safe');
 eq('header.payload.signature', RequestObjectStore::get($id), 'the object is served under its id');

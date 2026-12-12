@@ -4,6 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch: # update-versions.yml starts it on its PR branch
 
 permissions:
   contents: read
@@ -14,6 +15,7 @@ concurrency:
 
 jobs:
   unit:
+    # 8.3: OPNsense 25.7/26.1 (FreeBSD 14). 8.5: OPNsense 26.7 (FreeBSD 15).
     name: PHP ${{ matrix.php }} unit and dependency checks
     strategy:
       fail-fast: false
@@ -42,6 +44,18 @@ jobs:
           composer install --no-dev --no-interaction --classmap-authoritative \
             --no-scripts --no-plugins
 
+      - name: Check that lang/os-sso.pot has every translatable string
+        if: matrix.php == '8.3'
+        run: |
+          sudo apt-get install -y -qq gettext >/dev/null
+          strings() { grep -v -e '^#' -e 'POT-Creation-Date' "$1"; }
+          git show HEAD:lang/os-sso.pot > /tmp/committed.pot
+          sh tools/extract-strings.sh
+          if ! diff -u <(strings /tmp/committed.pot) <(strings lang/os-sso.pot); then
+            echo "::error::lang/os-sso.pot is out of date: run sh tools/extract-strings.sh and commit it"
+            exit 1
+          fi
+
       - name: Check PHP syntax
         run: find src test -type f -name '*.php' -print0 | xargs -0 -n1 php -l
 
@@ -68,7 +82,7 @@ jobs:
       - name: Run unit suite without skipped state tests
         run: |
           sudo install -d -m 0700 -o "$(id -u)" -g "$(id -g)" /var/db/os-sso
-          php test/unit/run.php
+          php -d error_reporting=-1 test/unit/run.php
           python3 test/unit/test_vpn_guard.py
           python3 test/unit/test_vpn_kill.py
 

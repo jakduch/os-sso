@@ -158,7 +158,7 @@ namespace {
 		$config->object()->system->user[0]->disabled = '0';
 		$vpnRefused = false;
 		try {
-			\OPNsense\SSO\VpnAuthorizer::authorize(str_repeat('a', 32), 'alice', '192.0.2.1');
+			\OPNsense\SSO\VpnAuthorizer::authorize(str_repeat('a', 32), 'alice', '192.0.2.1', 'fixture');
 		} catch (RuntimeException $error) {
 			$vpnRefused = str_contains($error->getMessage(), 'disabled or expired');
 		}

@@ -13,6 +13,7 @@ use OPNsense\SSO\AccessPolicy;
 use OPNsense\SSO\IdentityMapper;
 use OPNsense\SSO\GroupMapper;
 use OPNsense\SSO\SessionEstablisher;
+use OPNsense\SSO\SignedInLogin;
 use OPNsense\SSO\SessionRegistry;
 use OPNsense\SSO\VpnAuthorizer;
 use OPNsense\SSO\CaptivePortalAuthorizer;
@@ -56,6 +57,18 @@ class OidcController extends ApiControllerBase
     public function loginAction()
     {
         if ($this->session->get('Username') !== null) {
+            // A WebGUI login link opened by someone already signed in lands where the
+            // login would have; VPN, portal and non-navigation requests are refused.
+            $to = SignedInLogin::landing(
+                (string)($this->request->get('vpn') ?? ''),
+                (string)($this->request->get('cp') ?? ''),
+                (string)($this->request->get('url') ?? ''),
+                fn() => (string)($this->authServer($this->request->get('provider'))->ssoLoginRedirect ?? '')
+            );
+            if ($to !== null) {
+                $this->response->redirect($to, true);
+                return gettext('Already logged in.');
+            }
             $this->response->setStatusCode(400, 'Bad Request');
             return gettext('Already logged in.');
         }
@@ -134,18 +147,22 @@ class OidcController extends ApiControllerBase
             // only to find the flow -- the protocol verifies the JWT, then the state.
             $state = (string)($response['state'] ?? OidcProtocol::peekJarmState((string)($response['response'] ?? '')));
             $flow = $this->consumeFlow($state);
-            $provider = is_array($flow) && $flow['provider'] !== ''
-                ? (string)$flow['provider']
-                : $this->request->get('provider');
+            if (!is_array($flow) || (string)($flow['provider'] ?? '') === '') {
+                // The redirect_uri names no provider, so there is nothing else to go on.
+                throw new \RuntimeException(
+                    'OIDC: unknown or expired login (older than 10 minutes, or started in another browser)'
+                );
+            }
+            $provider = (string)$flow['provider'];
             $auth = $this->authServer($provider);
             $protocol = $this->protocolFor($provider, $auth);
 
             $identity = $protocol->handleCallback($response);
             $identity->authServer = (string)$provider;
 
-            $cp = is_array($flow) ? (string)($flow['cp'] ?? '') : '';
-            $cpurl = is_array($flow) ? (string)($flow['cpurl'] ?? '') : '';
-            $vpn = is_array($flow) ? (string)($flow['vpn'] ?? '') : '';
+            $cp = (string)($flow['cp'] ?? '');
+            $cpurl = (string)($flow['cpurl'] ?? '');
+            $vpn = (string)($flow['vpn'] ?? '');
             // The door this login is about to open has to be one this provider was
             // offered for. Asserted again here, not only at /login: this is the request
             // that authorizes something.
@@ -198,7 +215,7 @@ class OidcController extends ApiControllerBase
             // OpenVPN deferred web-auth path: authorize the tunnel, do NOT open a
             // WebGUI admin session (different security context).
             if ($vpn !== '') {
-                VpnAuthorizer::authorize($vpn, $username, (string)($_SERVER['REMOTE_ADDR'] ?? ''), [
+                VpnAuthorizer::authorize($vpn, $username, (string)($_SERVER['REMOTE_ADDR'] ?? ''), (string)$provider, [
                     'provider' => (string)$provider,
                     'issuer' => $protocol->getIssuer(),
                     'sub' => $identity->subject,
@@ -371,7 +388,7 @@ class OidcController extends ApiControllerBase
                 "default-src 'none'; frame-ancestors " . (implode(' ', $protocol->frontChannelOrigins()) ?: "'none'")
             );
             $sid = $protocol->frontChannelSid($_GET);
-            $ended = SessionRegistry::destroyForSubject($protocol->getIssuer(), '', $sid, (string)$provider);
+            $ended = SessionRegistry::destroyForSubject($protocol->getIssuer(), '', $sid);
             syslog(LOG_NOTICE, sprintf(
                 'os-sso oidc: front-channel logout from %s ended %d session(s)',
                 (string)$provider,
