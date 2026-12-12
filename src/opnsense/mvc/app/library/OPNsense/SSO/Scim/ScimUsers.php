@@ -399,6 +399,15 @@ final class ScimUsers
 
     private function assertMayTouch(\SimpleXMLElement $node): void
     {
+        if ($this->accounts->sharesUid($node)) {
+            // Shared uid, shared groups and records: writing to one writes to both
+            // (GHSA-wvvw-f723-h7ph). An administrator has to separate them first.
+            throw new ScimError(409, sprintf(
+                "'%s' shares uid %s with another local account; it is not managed until that is resolved",
+                (string)$node->name,
+                (string)$node->uid
+            ));
+        }
         if ($this->accounts->isPrivileged($node)) {
             throw new ScimError(403, sprintf(
                 "refusing to modify privileged account '%s' over SCIM",
@@ -478,7 +487,18 @@ final class ScimUsers
         if ($this->accounts->findByName($userName) !== null) {
             throw ScimError::conflict("a user named '" . $userName . "' already exists");
         }
-        return $this->accounts->setField($node, 'name', $userName);
+        try {
+            $this->accounts->assertNotSystemName($userName);
+        } catch (\RuntimeException $e) {
+            throw ScimError::conflict("'" . $userName . "' is a system account name");
+        }
+        $previous = (string)$node->name;
+        $changed = $this->accounts->setField($node, 'name', $userName);
+        if ($changed) {
+            // Or deactivating the account later would no longer find its sessions.
+            SessionRegistry::renameUser($previous, $userName);
+        }
+        return $changed;
     }
 
     /** Deactivating also ends the sessions -- that is the whole point of SCIM here. */

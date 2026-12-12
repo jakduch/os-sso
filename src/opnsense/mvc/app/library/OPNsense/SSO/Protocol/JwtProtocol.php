@@ -300,7 +300,6 @@ final class JwtProtocol
         $resp = curl_exec($ch);
         $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $err = curl_error($ch);
-        curl_close($ch);
         if ($resp === false) {
             throw new \RuntimeException('JWT: JWKS fetch failed: ' . $err);
         }

@@ -13,6 +13,7 @@ use OPNsense\SSO\AccessPolicy;
 use OPNsense\SSO\IdentityMapper;
 use OPNsense\SSO\GroupMapper;
 use OPNsense\SSO\SessionEstablisher;
+use OPNsense\SSO\SignedInLogin;
 use OPNsense\SSO\SessionRegistry;
 use OPNsense\SSO\VpnAuthorizer;
 use OPNsense\SSO\CaptivePortalAuthorizer;
@@ -55,6 +56,17 @@ class SamlController extends ApiControllerBase
     public function loginAction()
     {
         if ($this->session->get('Username') != null) {
+            // As for OIDC: see SignedInLogin.
+            $to = SignedInLogin::landing(
+                (string)($this->request->get('vpn') ?? ''),
+                (string)($this->request->get('cp') ?? ''),
+                (string)($this->request->get('url') ?? ''),
+                fn() => (string)($this->authServer($this->request->get('provider'))->ssoLoginRedirect ?? '')
+            );
+            if ($to !== null) {
+                $this->response->redirect($to, true);
+                return gettext('Already logged in.');
+            }
             $this->response->setStatusCode(400, 'Bad Request');
             return gettext('Already logged in.');
         }
@@ -81,7 +93,20 @@ class SamlController extends ApiControllerBase
             // Validated here, at the door: the portal page filters it too, but a
             // crafted login link never goes through the portal page.
             $cpurl = CaptivePortalAuthorizer::sanitizeRedirect((string)($this->request->get('cpurl') ?? ''));
-            $begin = $protocol->beginLogin((string)($this->request->get('url') ?? '/'), $vpn, $cp, $cpurl);
+            // Tie the login to this browser (SamlProtocol::bindingCookie()). Only over
+            // HTTPS: the cookie has to be SameSite=None to come back on the IdP's
+            // cross-site POST, and browsers only keep those when Secure.
+            $bind = $this->isHttps() ? bin2hex(random_bytes(32)) : '';
+            $begin = $protocol->beginLogin(
+                (string)($this->request->get('url') ?? '/'),
+                $vpn,
+                $cp,
+                $cpurl,
+                $bind !== '' ? hash('sha256', $bind) : ''
+            );
+            if ($bind !== '') {
+                $this->bindingCookie($begin['request_id'], $bind, time() + 600);
+            }
             if ($begin['binding'] === 'post') {
                 // HTTP-POST binding: the request travels in a self-submitting form, so
                 // this is the one page of ours that needs its script and a form-action
@@ -123,6 +148,10 @@ class SamlController extends ApiControllerBase
                 }
                 $inResponseTo = '';
                 $state = ['provider' => $provider, 'return' => '/'];
+            }
+            if ($inResponseTo !== '') {
+                $this->bindingCookie($inResponseTo, '', 1); // single use, like the state
+                SamlProtocol::assertSameBrowser($inResponseTo, $state, $_COOKIE);
             }
             $provider = $state['provider'];
             $auth = $this->authServer($provider);
@@ -185,7 +214,7 @@ class SamlController extends ApiControllerBase
             // OpenVPN deferred web-auth path: authorize the tunnel, no WebGUI session.
             $vpn = (string)($state['vpn'] ?? '');
             if ($vpn !== '') {
-                VpnAuthorizer::authorize($vpn, $username, (string)($_SERVER['REMOTE_ADDR'] ?? ''), [
+                VpnAuthorizer::authorize($vpn, $username, (string)($_SERVER['REMOTE_ADDR'] ?? ''), (string)$provider, [
                     'provider' => (string)$provider,
                     'issuer' => $protocol->getIdpEntityId(),
                     'sub' => $identity->subject,
@@ -379,6 +408,23 @@ class SamlController extends ApiControllerBase
     }
 
     /* ------------------------------------------------------------------ */
+
+    private function isHttps(): bool
+    {
+        return strtolower((string)($_SERVER['HTTPS'] ?? '')) === 'on';
+    }
+
+    /** Set (or, with an expiry in the past, drop) one login's browser-binding cookie. */
+    private function bindingCookie(string $requestId, string $value, int $expires): void
+    {
+        setcookie(SamlProtocol::bindingCookie($requestId), $value, [
+            'expires' => $expires,
+            'path' => '/api/sso/saml/acs',
+            'secure' => true,
+            'httponly' => true,
+            'samesite' => 'None',
+        ]);
+    }
 
     /**
      * End every recorded session belonging to the subject an SLO message named.

@@ -88,8 +88,17 @@ final class SamlProtocol implements ProtocolInterface
      *         the browser to url) or "post" (render html, a self-submitting form --
      *         some IdPs only accept the request over HTTP-POST)
      */
-    public function beginLogin(string $returnUrl, string $vpn = '', string $cp = '', string $cpurl = ''): array
-    {
+    /**
+     * @param string $browserBinding SHA-256 of the value of the cookie the caller sets
+     *        in this browser (bindingCookie()); '' to bind nothing (plain-HTTP GUI)
+     */
+    public function beginLogin(
+        string $returnUrl,
+        string $vpn = '',
+        string $cp = '',
+        string $cpurl = '',
+        string $browserBinding = ''
+    ): array {
         $auth = new Saml2Auth($this->settings());
         // login() with stay=true returns the redirect URL instead of redirecting.
         // ForceAuthn asks the IdP to re-authenticate rather than reuse its session; what
@@ -105,11 +114,13 @@ final class SamlProtocol implements ProtocolInterface
             "vpn" => preg_replace('/[^a-f0-9]/', '', $vpn),
             "cp" => preg_replace('/[^0-9]/', '', $cp),
             "cpurl" => $cpurl,
+            "bind" => $browserBinding,
             "ts" => time(),
         ]);
 
+        $requestId = (string) $auth->getLastRequestID();
         if (empty($this->cfg["authn_post_binding"])) {
-            return ["binding" => "redirect", "url" => $url, "html" => ""];
+            return ["binding" => "redirect", "url" => $url, "html" => "", "request_id" => $requestId];
         }
         // HTTP-POST binding: same request, base64 of the raw XML (the redirect
         // binding's DEFLATE is a property of that binding, not of the message).
@@ -120,7 +131,41 @@ final class SamlProtocol implements ProtocolInterface
                 (string) ($this->cfg["idp_sso_url"] ?? ""),
                 base64_encode((string) $auth->getLastRequestXML())
             ),
+            "request_id" => $requestId,
         ];
+    }
+
+    /**
+     * Name of the cookie that ties one login to the browser that started it.
+     *
+     * The ACS only had the response's InResponseTo to go on, and that is in the hands
+     * of whoever holds the signed response: an attacker who kept their own could have
+     * it posted from a victim's browser and sign the victim in as themselves (login
+     * CSRF; on the captive portal, the victim's traffic under the attacker's name).
+     * The session cookie cannot help -- the IdP's POST is cross-site, and it is
+     * SameSite=Lax -- so a cookie of its own, per request, carries the proof.
+     */
+    public static function bindingCookie(string $requestId): string
+    {
+        return 'os_sso_saml_' . substr(hash('sha256', $requestId), 0, 16);
+    }
+
+    /**
+     * Refuse a response posted by another browser than the one that asked for it.
+     *
+     * @param array $state what consumeState() returned for the response's request
+     * @param array $cookies the request's cookies
+     */
+    public static function assertSameBrowser(string $requestId, array $state, array $cookies): void
+    {
+        $expected = (string) ($state["bind"] ?? "");
+        if ($expected === "") {
+            return; // a plain-HTTP GUI, or a login started before this check existed
+        }
+        $value = (string) ($cookies[self::bindingCookie($requestId)] ?? "");
+        if ($value === "" || !hash_equals($expected, hash("sha256", $value))) {
+            throw new \RuntimeException("SAML: the response was not requested from this browser");
+        }
     }
 
     /** Self-submitting form carrying the AuthnRequest over the HTTP-POST binding. */
@@ -477,11 +522,6 @@ final class SamlProtocol implements ProtocolInterface
     }
 
     /**
-     * Process an incoming SLO message: a LogoutResponse (SP-initiated round-trip,
-     * validated against $requestId) or a LogoutRequest (IdP-initiated -- returns
-     * the LogoutResponse redirect to send back). Throws on validation failure.
-     */
-    /**
      * The HTTP-POST counterpart: the same message, in the request body, signed inside
      * the XML instead of over the query string.
      *
@@ -578,17 +618,31 @@ final class SamlProtocol implements ProtocolInterface
     }
 
     /**
+     * Process an incoming SLO message: a LogoutResponse (SP-initiated round-trip,
+     * validated against $requestId) or a LogoutRequest (IdP-initiated -- returns
+     * the LogoutResponse redirect to send back). Throws on validation failure.
+     *
+     * The local session is left alone: which session to end is the caller's decision
+     * (a LogoutRequest may name somebody else than whoever holds this browser), and
+     * php-saml would otherwise destroy this browser's before the caller could look.
+     *
+     * @param string $requestId the id of the LogoutRequest this session sent, '' when
+     *        it sent none -- and then a LogoutResponse is refused: nothing asked for it,
+     *        and a signed one captured earlier must not log out whoever it is shown to
      * @param bool $querySigned whether the signature travelled on the query string, as
      *        the redirect binding puts it -- false when this class already verified an
      *        embedded one (processSloPost)
      */
     public function processSlo(string $requestId, bool $querySigned = true): array
     {
+        if ($requestId === '' && !isset($_GET['SAMLRequest'])) {
+            throw new \RuntimeException('SAML SLO: a LogoutResponse this session never asked for');
+        }
         if ($querySigned) {
             $this->assertStrongSloSignature($_GET);
         }
         $auth = new Saml2Auth($this->settings(true, $querySigned));
-        $url = $auth->processSLO(false, $requestId !== '' ? $requestId : null, false, null, true);
+        $url = $auth->processSLO(true, $requestId !== '' ? $requestId : null, false, null, true);
         $errors = $auth->getErrors();
         if (!empty($errors)) {
             throw new \RuntimeException(

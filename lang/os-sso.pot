@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: os-sso\n"
 "Report-Msgid-Bugs-To: https://github.com/jakduch/os-sso/issues\n"
-"POT-Creation-Date: 2026-11-12 15:37+0100\n"
+"POT-Creation-Date: 2026-12-12 22:32+0100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -32,48 +32,263 @@ msgid ""
 "separately when used."
 msgstr ""
 
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/JwtController.php:51
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:60
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:123
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:59
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:104
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:82
+msgid "unknown SSO provider"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:141
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:162
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SettingsController.php:70
+msgid "POST required"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:213
+msgid "manual configuration"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:223
+msgid "metadata document"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:223
+msgid "metadata document (signature verified)"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:236
+msgid "static public key"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:244
+msgid "JWKS endpoint"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:289
+msgid "Redirect / callback"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:290
+msgid "Back-channel logout"
+msgstr ""
+
+#. Entra ID only offers this one (no back-channel); register it there.
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:292
+msgid "Front-channel logout"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:293
+msgid "Post-logout redirect"
+msgstr ""
+
+#. Only of interest with private_key_jwt, but cheap to always show:
+#. it is where the IdP reads our client public key from.
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:296
+msgid "Client JWKS"
+msgstr ""
+
+#. Only with a request object by reference; Keycloak wants it registered.
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:298
+msgid "Request object URI"
+msgstr ""
+
+#. What the login button opens; the way in when the button is hidden,
+#. and the "initiate login URI" an IdP app launcher wants.
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:301
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:309
+msgid "Login (direct link)"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:306
+msgid "ACS"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:307
+msgid "EntityID / metadata"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:308
+msgid "SLO"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:313
+msgid "Forward-auth login"
+msgstr ""
+
+#. One base URL for every provider: the bearer token is what says which
+#. one a request belongs to.
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/DiagnosticsController.php:319
+msgid "SCIM base URL"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/JwtController.php:61
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/JwtController.php:64
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:70
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:73
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:136
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:68
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:71
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:129
 msgid "Already logged in."
 msgstr ""
 
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/JwtController.php:126
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:231
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:222
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/JwtController.php:139
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:248
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:251
 msgid "Login successful, redirecting..."
 msgstr ""
 
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/JwtController.php:200
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:578
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:604
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/JwtController.php:213
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:595
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:650
 msgid "SSO login failed. See the firewall system log for details."
 msgstr ""
 
 #: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/LogoutController.php:64
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:419
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:369
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:436
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:398
 msgid "Logging out..."
 msgstr ""
 
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:115
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:96
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/OidcController.php:128
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:121
 msgid "Redirecting to identity provider..."
 msgstr ""
 
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:338
-#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:378
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:367
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/Api/SamlController.php:407
 msgid "Logged out."
 msgstr ""
 
 #: src/opnsense/mvc/app/controllers/OPNsense/SSO/DiagnosticsController.php:20
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Menu/Menu.xml:17
 msgid "SSO Diagnostics"
 msgstr ""
 
 #: src/opnsense/mvc/app/controllers/OPNsense/SSO/SettingsController.php:24
 msgid "OpenVPN web-auth"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:4
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:49
+msgid "Enabled"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:6
+msgid ""
+"\n"
+"            A disabled profile is left out of vpn.conf, so an OpenVPN server "
+"pointing at\n"
+"            it refuses the connection rather than deferring it.\n"
+"        "
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:13
+msgid "Profile name"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:15
+msgid ""
+"\n"
+"            A unique identifier that binds the selected OpenVPN instances to "
+"this\n"
+"            web-auth policy. Apply passes it to the managed authentication "
+"hook\n"
+"            automatically. Only legacy manually wired servers need to "
+"reference it in\n"
+"            auth-user-pass-verify. Letters, digits and underscores only.\n"
+"        "
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:24
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:51
+msgid "Protocol"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:26
+msgid "Which SSO flow the VPN client's browser is sent through."
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:30
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:52
+msgid "Authentication server"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:32
+msgid ""
+"\n"
+"            Which SSO authentication server drives this VPN login. The list "
+"holds the\n"
+"            OIDC and SAML servers configured under System - Access - "
+"Servers.\n"
+"        "
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:39
+msgid "OpenVPN server instances"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:41
+msgid ""
+"\n"
+"            The enabled OpenVPN servers this profile protects. Apply "
+"automatically\n"
+"            installs and guards the deferred web-auth directives on every "
+"selected\n"
+"            instance. Leave empty only for legacy servers that are still "
+"wired manually.\n"
+"        "
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:49
+msgid "Firewall host[:port]"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:51
+msgid ""
+"\n"
+"            Public host the VPN client's browser opens, e.g. "
+"vpn.example.com. It must\n"
+"            resolve and be reachable from the client BEFORE the tunnel is "
+"up, and match\n"
+"            the certificate the WebGUI presents.\n"
+"        "
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:59
+msgid "Require the username to match"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:61
+msgid ""
+"\n"
+"            Refuse the tunnel when the username the OpenVPN client sent is "
+"not the\n"
+"            account that just signed in through the IdP. OpenVPN keeps using "
+"the name\n"
+"            the client asked for - it drives username-as-common-name, client-"
+"config-dir\n"
+"            and per-user rules - and the browser login otherwise only "
+"decides whether\n"
+"            the tunnel comes up, not whose it is. This is enabled by default "
+"and also\n"
+"            refuses an empty username. Turn it off only when the server "
+"never uses the\n"
+"            username for identity, policy, addressing or revocation and the "
+"clients send\n"
+"            a deliberate throwaway value.\n"
+"        "
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:74
+msgid "Web-auth timeout (s)"
+msgstr ""
+
+#: src/opnsense/mvc/app/controllers/OPNsense/SSO/forms/dialogProfile.xml:76
+msgid ""
+"\n"
+"            How long OpenVPN waits for the browser login to complete before "
+"giving up\n"
+"            on the connection attempt (30-900).\n"
+"        "
 msgstr ""
 
 #: src/opnsense/mvc/app/library/OPNsense/Auth/SsoJwt.php:59
@@ -499,6 +714,7 @@ msgid "Landing URL must be a same-site path starting with \"/\"."
 msgstr ""
 
 #: src/opnsense/mvc/app/library/OPNsense/Auth/SsoOidc.php:71
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Settings.xml:45
 msgid "OpenID Connect"
 msgstr ""
 
@@ -843,6 +1059,7 @@ msgid ""
 msgstr ""
 
 #: src/opnsense/mvc/app/library/OPNsense/Auth/SsoSaml.php:66
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Settings.xml:46
 msgid "SAML 2.0"
 msgstr ""
 
@@ -1152,16 +1369,16 @@ msgid ""
 "signed Destination/ACS match."
 msgstr ""
 
-#: src/opnsense/mvc/app/library/OPNsense/SSO/CaptivePortalAuthorizer.php:331
+#: src/opnsense/mvc/app/library/OPNsense/SSO/CaptivePortalAuthorizer.php:336
 #, php-format
 msgid "Continuing to %s"
 msgstr ""
 
-#: src/opnsense/mvc/app/library/OPNsense/SSO/CaptivePortalAuthorizer.php:335
+#: src/opnsense/mvc/app/library/OPNsense/SSO/CaptivePortalAuthorizer.php:340
 msgid "Connected"
 msgstr ""
 
-#: src/opnsense/mvc/app/library/OPNsense/SSO/CaptivePortalAuthorizer.php:337
+#: src/opnsense/mvc/app/library/OPNsense/SSO/CaptivePortalAuthorizer.php:342
 #, php-format
 msgid "Signed in as %s. You now have network access."
 msgstr ""
@@ -1190,22 +1407,47 @@ msgstr ""
 msgid "Confirm that you want to end your session."
 msgstr ""
 
-#: src/opnsense/mvc/app/library/OPNsense/SSO/Protocol/SamlProtocol.php:131
+#: src/opnsense/mvc/app/library/OPNsense/SSO/Protocol/SamlProtocol.php:176
 msgid "Signing in"
 msgstr ""
 
-#: src/opnsense/mvc/app/library/OPNsense/SSO/Protocol/SamlProtocol.php:132
+#: src/opnsense/mvc/app/library/OPNsense/SSO/Protocol/SamlProtocol.php:177
 msgid "Continue to the identity provider"
 msgstr ""
 
-#: src/opnsense/mvc/app/library/OPNsense/SSO/VpnAuthorizer.php:93
+#: src/opnsense/mvc/app/library/OPNsense/SSO/VpnAuthorizer.php:103
 msgid "VPN authorized"
 msgstr ""
 
-#: src/opnsense/mvc/app/library/OPNsense/SSO/VpnAuthorizer.php:95
+#: src/opnsense/mvc/app/library/OPNsense/SSO/VpnAuthorizer.php:105
 #, php-format
 msgid ""
 "Signed in as %s. You can close this window and return to your VPN client."
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/ACL/ACL.xml:10
+msgid "System: Access: SSO VPN web-auth"
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/ACL/ACL.xml:17
+msgid "System: Access: SSO Diagnostics"
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/ACL/ACL.xml:32
+msgid "Lobby: Logout"
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Menu/Menu.xml:11
+msgid "Logout"
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Menu/Menu.xml:14
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:250
+msgid "Access"
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Menu/Menu.xml:15
+msgid "SSO VPN web-auth"
 msgstr ""
 
 #: src/opnsense/mvc/app/models/OPNsense/SSO/Settings.php:47
@@ -1231,6 +1473,26 @@ msgstr ""
 msgid ""
 "Clear Authentication on every selected OpenVPN instance; os-sso supplies its "
 "authentication hook."
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Settings.xml:33
+msgid "A profile name is 1-32 letters, digits or underscores."
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Settings.xml:36
+msgid "This profile name is already in use."
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Settings.xml:58
+msgid "Select a configured OIDC or SAML authentication server."
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Settings.xml:83
+msgid "Enter the firewall host[:port] the VPN client's browser reaches."
+msgstr ""
+
+#: src/opnsense/mvc/app/models/OPNsense/SSO/Settings.xml:99
+msgid "The web-auth timeout must be between 30 and 900 seconds."
 msgstr ""
 
 #: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:54
@@ -1273,131 +1535,143 @@ msgstr ""
 msgid "Base URL not set (derived from the request Host)"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:77
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:85
 msgid "No SSO authentication server is configured yet."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:88
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:96
 msgid "Test"
 msgstr ""
 
 #: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:106
+msgid "failed"
+msgstr ""
+
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:114
 msgid "reachable"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:112
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:120
 msgid "Nothing is open."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:124
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:132
 msgid "idle timeout only"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:126
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:134
 msgid "End this session now."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:127
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:135
 msgid "End"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:151
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:159
 msgid "End this SSO session? The user will have to sign in again."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:160
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:168
 msgid ""
 "End every open SSO session, including your own if you signed in through SSO?"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:167
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:175
 msgid "Ended"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:167
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:175
 msgid "session(s)."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:168
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:179
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:176
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:187
 msgid "Failed."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:178
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:186
 msgid "Dropped"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:178
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:186
 msgid "cached file(s)."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:199
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:207
 msgid "Refresh"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:202
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:210
 msgid ""
 "Drop the cached discovery documents, JWKS, SAML metadata and icons so the "
 "next login refetches them."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:203
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:211
 msgid "Flush caches"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:208
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:217
+msgid "Local accounts share a uid."
+msgstr ""
+
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:218
+msgid ""
+"Accounts on the same uid share their group memberships, so each holds the "
+"privileges of the other. SSO logins and SCIM refuse these accounts until "
+"each has a uid of its own: review their groups, then delete and recreate the "
+"account that should not have that uid."
+msgstr ""
+
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:222
 msgid "Providers"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:213
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:227
 msgid "Name"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:214
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:228
 msgid "Type"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:215
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:229
 msgid "URLs to register at the IdP, and policy"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:216
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:230
 msgid "Connectivity"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:224
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:238
 msgid "Open SSO access"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:226
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:240
 msgid "End every session os-sso opened."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:227
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:241
 msgid "End all"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:235
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:249
 msgid "User"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:236
-msgid "Access"
-msgstr ""
-
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:237
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:251
 msgid "Provider"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:238
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:252
 msgid "IdP subject"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:239
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:253
 msgid "Signed in"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:240
+#: src/opnsense/mvc/app/views/OPNsense/SSO/diagnostics.volt:254
 msgid "Expires"
 msgstr ""
 
@@ -1420,38 +1694,31 @@ msgstr ""
 msgid "Profiles without selected instances retain the legacy manual wiring."
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:45
-msgid "Enabled"
-msgstr ""
-
-#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:46
-msgid "Profile"
-msgstr ""
-
-#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:47
-msgid "Protocol"
-msgstr ""
-
-#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:48
-msgid "Authentication server"
-msgstr ""
-
-#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:49
-msgid "Host"
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:42
+msgid ""
+"After changing settings, please remember to apply them with the button below"
 msgstr ""
 
 #: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:50
+msgid "Profile"
+msgstr ""
+
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:53
+msgid "Host"
+msgstr ""
+
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:54
 msgid "Timeout"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:51
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:55
 msgid "Commands"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:69
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:73
 msgid "Apply"
 msgstr ""
 
-#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:78
+#: src/opnsense/mvc/app/views/OPNsense/SSO/settings.volt:82
 msgid "Edit web-auth profile"
 msgstr ""

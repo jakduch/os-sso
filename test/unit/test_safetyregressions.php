@@ -101,7 +101,7 @@ Backend::$observer = function (string $action) use (&$observedGrant): void {
 		$observedGrant = count(SessionRegistry::listActive()) === 1;
 	}
 };
-eq('alice', VpnAuthorizer::authorize(str_repeat('a', 32), 'alice', '192.0.2.1', ['issuer' => 'https://idp.example', 'sub' => 'alice-sub']), 'a revocable tunnel is authorized');
+eq('alice', VpnAuthorizer::authorize(str_repeat('a', 32), 'alice', '192.0.2.1', 'fixture', ['issuer' => 'https://idp.example', 'sub' => 'alice-sub']), 'a revocable tunnel is authorized');
 Backend::$observer = null;
 truthy($observedGrant, 'the registry entry already exists when OpenVPN receives approval');
 SessionRegistry::destroyAll();
@@ -110,7 +110,7 @@ rmdir($sessions);
 file_put_contents($sessions, 'block the session store, leave the config lock usable');
 try {
 	Backend::$calls = [];
-	throws(fn() => VpnAuthorizer::authorize(str_repeat('b', 32), 'alice', '192.0.2.1'), 'could not be recorded', 'an unusable registry prevents approval');
+	throws(fn() => VpnAuthorizer::authorize(str_repeat('b', 32), 'alice', '192.0.2.1', 'fixture'), 'could not be recorded', 'an unusable registry prevents approval');
 	eq(['sso vpn_inspect'], array_column(Backend::$calls, 0), 'no positive verdict is sent when persistence fails');
 } finally {
 	unlink($sessions);
@@ -139,11 +139,11 @@ eq(1, SessionRegistry::destroyAll(), 'the username-based grant is revoked');
 eq(['client.name'], Backend::$calls[0][1], 'management receives the client username rather than the certificate name');
 Backend::$responses['sso vpn_inspect'] = "ok Alice Smith \n";
 Backend::$responses['sso vpn_verdict'] = "ok Alice Smith \n";
-eq('Alice Smith ', VpnAuthorizer::authorize(str_repeat('c', 32), 'alice', '192.0.2.1'), 'a space in the client identity is preserved exactly');
+eq('Alice Smith ', VpnAuthorizer::authorize(str_repeat('c', 32), 'alice', '192.0.2.1', 'fixture'), 'a space in the client identity is preserved exactly');
 eq('Alice Smith ', SessionRegistry::listActive()[0]['vpn_username'], 'the durable revocation identity is not trimmed');
 SessionRegistry::destroyAll();
 Backend::$responses['sso vpn_inspect'] = 'ok invalid+identity';
 Backend::$calls = [];
-throws(fn() => VpnAuthorizer::authorize(str_repeat('d', 32), 'alice', '192.0.2.1'), 'cannot be inspected', 'an identity unsupported by the revoker is refused before approval');
+throws(fn() => VpnAuthorizer::authorize(str_repeat('d', 32), 'alice', '192.0.2.1', 'fixture'), 'cannot be inspected', 'an identity unsupported by the revoker is refused before approval');
 eq(['sso vpn_inspect'], array_column(Backend::$calls, 0), 'unrevocable identities receive no positive verdict');
 Backend::$responses = [];

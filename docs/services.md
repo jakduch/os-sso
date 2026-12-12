@@ -20,6 +20,12 @@ A provider whose **Applies to** does not list `webgui` gets no button - and its 
 endpoint refuses a WebGUI login, which is the half that matters: the button is only the
 part an attacker does not need.
 
+A login link opened by someone **already signed in** (a dashboard tile, a bookmark, an IdP
+app launcher) does not start a second login: it lands where the login would have - the
+page the link asks for (`url=`), else the provider's **Default landing URL**, else the
+dashboard. A VPN or portal login link, or a request the browser does not report as a
+top-level navigation, is still refused.
+
 ## Captive Portal
 
 1. Add the OIDC/SAML server.
@@ -142,6 +148,12 @@ unwritable registry refuses the new tunnel instead of creating untracked access.
 > common name equals the username. Both names
 > are logged on the firewall when that compatibility mode is used.
 
+The browser login has to be completed at the profile's own provider, from the VPN
+client's IP address: the login link is in the client's hands, and a login at any other
+SSO provider configured on the firewall is refused. The address is compared as is, IPv6
+included, so a dual-stack client has to reach the WebGUI over the same address family
+(and through the same NAT) as the tunnel.
+
 Use a web-auth-capable client (OpenVPN Connect, OpenVPN 3 Linux) - see
 [`test/vpn-client/README.md`](../test/vpn-client/README.md). With web-auth disabled the
 script denies the connection rather than deferring it. What the client sees:
@@ -156,6 +168,11 @@ Initialization Sequence Completed
 and on the firewall: `os-sso vpn: authorized tunnel for 'kctest' from 10.0.2.2`.
 
 ## Logout
+
+The WebGUI's **Logout** menu item needs the *Lobby: Logout* privilege
+(`page-system-sso-logout`). Groups with *All pages* have it, and installing or upgrading
+gives it to every group and user that has core's own Logout privilege; a group created
+later needs it added, or its members see no Logout item - see [Install](install.md).
 
 The WebGUI **Logout** button performs Single Logout: it ends the IdP session for OIDC
 (`end_session_endpoint`) and SAML, and falls back to the normal local logout for password

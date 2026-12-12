@@ -99,6 +99,15 @@ if [ -z "${auth_pending_file:-}" ] || [ -z "${auth_control_file:-}" ]; then
     exit 1
 fi
 
+# SHA-256 of a string, hex: sha256(1) on FreeBSD, sha256sum elsewhere.
+sha256_of() {
+    if command -v sha256 >/dev/null 2>&1; then
+        printf '%s' "$1" | sha256 -q
+    else
+        printf '%s' "$1" | sha256sum | cut -d' ' -f1
+    fi
+}
+
 mkdir -p "$STATE_DIR"
 # Fail closed: a state dir we cannot lock down (e.g. pre-existing world-readable, or
 # a symlink someone planted) must not hold the per-session control-file path + client
@@ -119,7 +128,15 @@ find "$STATE_DIR" -type f -mmin "+$((TIMEOUT / 60 + 2))" -delete 2>/dev/null || 
 # the SSO login comes from the same IP as the VPN client (binds the deferred
 # approval to the connecting peer).
 SID=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-CLIENT_IP="${untrusted_ip:-${trusted_ip:-}}"
+# IPv4 or IPv6, whichever the client connected over -- OpenVPN sets *_ip6 instead of
+# *_ip for an IPv6 peer, and an empty address would let the verdict skip the check.
+# An IPv4 peer on a dual-stack socket can arrive IPv4-mapped (::ffff:a.b.c.d).
+CLIENT_IP="${untrusted_ip:-${trusted_ip:-${untrusted_ip6:-${trusted_ip6:-}}}}"
+CLIENT_IP=$(printf '%s' "$CLIENT_IP" | tr 'A-F' 'a-f' | sed 's/^::ffff://')
+if [ -z "$CLIENT_IP" ]; then
+    echo "os-sso vpn: OpenVPN gave no client address to bind the browser login to" >&2
+    exit 1
+fi
 # Whatever the client typed at the prompt -- untrusted, and OpenVPN never revisits
 # it on a deferred path, so vpn_verdict.sh logs it next to the account that really
 # authenticated and can refuse a mismatch when the operator asked it to. Reduced to
@@ -131,6 +148,11 @@ CLIENT_IP="${untrusted_ip:-${trusted_ip:-}}"
     # Which profile deferred this attempt: the verdict script needs it to read the
     # right ENFORCE_USERNAME back out of vpn.conf.
     printf '%s\n' "$PROFILE"
+    # And which provider it sent the client to, as a SHA-256 so no provider name has
+    # to survive configd's argument handling: the verdict refuses a login completed at
+    # any other one. The WEB_AUTH url is in the client's hands, and its provider=
+    # parameter is easily changed to a provider this profile does not use.
+    printf '%s\n' "$(sha256_of "$PROVIDER")"
 } > "$STATE_DIR/$SID"
 chmod 600 "$STATE_DIR/$SID" || { rm -f "$STATE_DIR/$SID"; echo "os-sso vpn: cannot secure session file" >&2; exit 1; }
 

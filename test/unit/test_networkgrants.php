@@ -24,7 +24,7 @@ foreach ([
 ] as $reason => $users) {
 	Tree::build($users);
 	Backend::$calls = [];
-	throws(fn() => VpnAuthorizer::authorize(str_repeat('a', 32), 'alice', '192.0.2.1'), '', 'an account ' . $reason . ' after mapping cannot get VPN approval');
+	throws(fn() => VpnAuthorizer::authorize(str_repeat('a', 32), 'alice', '192.0.2.1', 'fixture'), '', 'an account ' . $reason . ' after mapping cannot get VPN approval');
 	eq([], Backend::$calls, 'no privileged VPN operation occurs for the unusable account');
 	SessionRegistry::destroyAll();
 }
@@ -36,7 +36,7 @@ Backend::$observer = function (string $action) use (&$lockedDuringVerdict): void
 	}
 };
 try {
-	eq('alice', VpnAuthorizer::authorize(str_repeat('b', 32), 'alice', '192.0.2.1'), 'an enabled account still receives approval');
+	eq('alice', VpnAuthorizer::authorize(str_repeat('b', 32), 'alice', '192.0.2.1', 'fixture'), 'an enabled account still receives approval');
 	truthy($lockedDuringVerdict, 'account validation, grant persistence and verdict share the core lock');
 } finally {
 	Backend::$observer = null;
@@ -85,7 +85,7 @@ Backend::$observer = function (string $action) use (&$unlockedDuringRollback): v
 	}
 };
 try {
-	throws(fn() => VpnAuthorizer::authorize(str_repeat('c', 32), 'alice', '192.0.2.1'), 'configd transport failure', 'the original authorization failure propagates');
+	throws(fn() => VpnAuthorizer::authorize(str_repeat('c', 32), 'alice', '192.0.2.1', 'fixture'), 'configd transport failure', 'the original authorization failure propagates');
 	$pending = SessionRegistry::listActive();
 	eq(1, count($pending), 'an unacknowledged disconnect leaves a retryable grant');
 	truthy($pending[0]['revocation_pending'] ?? false, 'revocation starts immediately rather than at original expiry');

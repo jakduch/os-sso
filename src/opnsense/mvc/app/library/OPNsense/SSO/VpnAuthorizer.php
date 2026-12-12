@@ -23,15 +23,16 @@ final class VpnAuthorizer
      * @param string $username verified local username (for audit)
      * @param string $browserIp source IP of the browser completing the SSO login;
      *               must match the VPN client's IP (enforced by vpn_verdict.sh)
+     * @param string $provider verified provider name for this login
      * @return string the exact client username used to locate management client IDs
      * @throws \RuntimeException on an unknown session, ip mismatch, or failed write
      */
-    public static function authorize(string $vpn, string $username, string $browserIp, array $idpSession = []): string
+    public static function authorize(string $vpn, string $username, string $browserIp, string $provider, array $idpSession = []): string
     {
 		$handle = null;
 		try {
-			return ConfigLock::with(function () use ($vpn, $username, $browserIp, $idpSession, &$handle): string {
-				return self::authorizeLocked($vpn, $username, $browserIp, $idpSession, $handle);
+			return ConfigLock::with(function () use ($vpn, $username, $browserIp, $provider, $idpSession, &$handle): string {
+				return self::authorizeLocked($vpn, $username, $browserIp, $provider, $idpSession, $handle);
 			});
 		} catch (\Throwable $error) {
 			// Cleanup can wait on a backend. Release the global configuration lock first.
@@ -43,7 +44,7 @@ final class VpnAuthorizer
 	}
 
 
-	private static function authorizeLocked(string $vpn, string $username, string $browserIp, array $idpSession, ?string &$handle): string
+	private static function authorizeLocked(string $vpn, string $username, string $browserIp, string $provider, array $idpSession, ?string &$handle): string
 	{
 		$account = (new LocalAccountWriter())->findByName($username);
 		if ($account === null) {
@@ -61,7 +62,7 @@ final class VpnAuthorizer
         // configd into a positional shell argument.
         $user = preg_replace('/[^A-Za-z0-9._\- ]/', '', $username);
         $backend = new Backend();
-        $inspect = rtrim((string)$backend->configdpRun('sso vpn_inspect', [$sid, $ip, $user], false, 10, 3), "\r\n");
+        $inspect = rtrim((string)$backend->configdpRun('sso vpn_inspect', [$sid, $ip, $user, self::providerSum($provider)], false, 10, 3), "\r\n");
         $parts = explode(' ', $inspect, 2);
         $clientUsername = $parts[1] ?? '';
         if (($parts[0] ?? '') !== 'ok' || preg_match('/^[A-Za-z0-9._@ -]{1,64}$/D', $clientUsername) !== 1) {
@@ -78,12 +79,21 @@ final class VpnAuthorizer
         }
 		// These local verdict scripts should finish promptly; bound the time for
 		// which a stalled configd can keep all configuration writers waiting.
-		$out = rtrim((string)$backend->configdpRun('sso vpn_verdict', [$sid, '1', $ip, $user], false, 10, 3), "\r\n");
+		$out = rtrim((string)$backend->configdpRun('sso vpn_verdict', [$sid, '1', $ip, $user, self::providerSum($provider)], false, 10, 3), "\r\n");
 		if ($out !== $inspect) {
 			throw new \RuntimeException('VPN authorization failed: ' . $out);
 		}
         syslog(LOG_NOTICE, sprintf("os-sso vpn: authorized tunnel for '%s' from %s", $username, $ip));
         return $clientUsername;
+    }
+
+    /**
+     * The provider as the hook script hashes it: vpn.conf holds the name with single
+     * quotes dropped (the template quotes it with them).
+     */
+    public static function providerSum(string $provider): string
+    {
+        return hash('sha256', str_replace("'", '', $provider));
     }
 
     /** Minimal "close this window" page shown to the VPN client's browser. */
