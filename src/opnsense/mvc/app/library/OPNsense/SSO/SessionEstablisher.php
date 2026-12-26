@@ -59,17 +59,7 @@ final class SessionEstablisher
 	private function establishLocked(string $localUsername, string $authServerName, array $idpSession): void
 	{
         $cnf = Config::getInstance()->object();
-
-        // 1. The local user must exist AND be enabled, or the ACL grants nothing.
-        $userNode = $this->findEnabledUser($cnf, $localUsername);
-        if ($userNode === null) {
-            throw new \RuntimeException(
-                sprintf(
-                    "SSO: refusing to establish session, local user '%s' is missing, disabled or expired",
-                    $localUsername
-                )
-            );
-        }
+        $this->assertEnabled($cnf, $localUsername);
 
         // 2. Anti-fixation. Non-negotiable. true => destroy the old session id.
         if (!session_regenerate_id(true)) {
@@ -99,6 +89,8 @@ final class SessionEstablisher
             'sub' => (string)($idpSession['sub'] ?? ''),
             'sid' => (string)($idpSession['sid'] ?? ''),
             'lifetime' => (int)($idpSession['lifetime'] ?? 0),
+            'refresh_token' => (string)($idpSession['refresh_token'] ?? ''),
+            'dpop_key' => (string)($idpSession['dpop_key'] ?? ''),
         ]);
         if (!$recorded) {
             throw new \RuntimeException('SSO: browser session could not be recorded');
@@ -109,6 +101,19 @@ final class SessionEstablisher
 
         // 7. Privileges: intentionally untouched. Resolved by OPNsense\Core\ACL
         //    from group membership on the next request.
+    }
+
+    /** @throws \RuntimeException when the account is missing, disabled or expired */
+    private function assertEnabled(\SimpleXMLElement $cnf, string $localUsername): void
+    {
+        if ($this->findEnabledUser($cnf, $localUsername) === null) {
+            throw new \RuntimeException(
+                sprintf(
+                    "SSO: refusing to establish session, local user '%s' is missing, disabled or expired",
+                    $localUsername
+                )
+            );
+        }
     }
 
     private function findEnabledUser(\SimpleXMLElement $cnf, string $username): ?\SimpleXMLElement
@@ -145,11 +150,11 @@ final class SessionEstablisher
 
     private function audit(string $username, string $authServerName): void
     {
-        openlog("audit", LOG_ODELAY, LOG_AUTH);
-        syslog(
-            LOG_NOTICE,
-            sprintf("Successful login for user '%s' via SSO (%s)", $username, $authServerName)
-        );
-        closelog();
+        AuditLog::line(sprintf("Successful login for user '%s' via SSO (%s)", $username, $authServerName));
+        AuditLog::event('login_success', [
+            'service' => 'webgui',
+            'provider' => $authServerName,
+            'user' => $username,
+        ]);
     }
 }

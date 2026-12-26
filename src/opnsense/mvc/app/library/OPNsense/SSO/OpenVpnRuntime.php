@@ -116,6 +116,7 @@ final class OpenVpnRuntime
             static fn(string $line): bool => preg_match('/^(?:--)?auth-user-pass-verify(?:\s|$)/', $line) === 1
         ));
         $expected = sprintf('auth-user-pass-verify "%s %s" via-file', OpenVpnIntegration::HOOK, $profile);
-        return $verifiers === [$expected] && in_array('auth-user-pass-optional', $lines, true);
+        $tokens = array_filter($lines, static fn(string $line): bool => preg_match('/^(?:--)?auth-gen-token(?:\s|$)/', $line) === 1);
+        return $tokens === [] && $verifiers === [$expected] && in_array('auth-user-pass-optional', $lines, true);
     }
 }

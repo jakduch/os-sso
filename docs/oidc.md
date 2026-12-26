@@ -34,10 +34,20 @@ first, so auto-selecting one the moment an IdP advertises it would break every l
 | `private_key_jwt` | a client private key (PEM) + algorithm, optional `kid` | none |
 | `tls_client_auth` / `self_signed_…` | a client certificate + key (PEM) | none |
 
+A shared secret expires at the IdP (Entra ID: 6 to 24 months) and carries no date of its
+own: write the date the IdP showed in **Client secret expires on**, and the firewall warns
+from 30 days ahead - [expiring credentials](diagnostics.md#expiring-credentials). A
+mutual-TLS certificate is read for its own date.
+
 For `private_key_jwt`, point the IdP's *JWKS URL* at
 `https://<opnsense>/api/sso/oidc/jwks?provider=<name>` (listed on the diagnostics page):
 it serves the public key derived from the private one and nothing else, so a rollover
-needs no copy-paste. Mutual TLS follows RFC 8705 - an `mtls_endpoint_aliases` token
+needs no copy-paste.
+
+RSA-PSS (`PS256`/`PS384`/`PS512`) is not supported, neither for ID tokens nor for the
+client assertion: the JWT library verifies it only with phpseclib, which the plugin does
+not ship. An IdP that signs with it has to be switched to `RS256` (or an EC algorithm).
+Mutual TLS follows RFC 8705 - an `mtls_endpoint_aliases` token
 endpoint is used automatically.
 
 ## Hardening options
@@ -49,7 +59,8 @@ endpoint is used automatically.
 - **form_post response mode** - keeps the authorization code out of the URL.
 - **Pushed authorization requests** (PAR, RFC 9126) - the request goes over the back
   channel and the browser only carries an opaque reference. Used automatically when the
-  IdP declares it requires them.
+  IdP declares it requires them. When it is on and the IdP publishes no endpoint for it,
+  the request goes through the browser and each login logs a warning.
 - **Signed request object** (JAR, RFC 9101) - the whole authorization request travels
   as a JWT signed with the client private key (the one private_key_jwt uses), so the IdP
   knows it is untouched and comes from this client. Combines with PAR, which then pushes
@@ -107,6 +118,10 @@ endpoint.
 | **Keycloak** | `https://<kc>/realms/<realm>` | add a *Group Membership* mapper → `groups` |
 | **Authentik** | `https://<authentik>/application/o/<slug>/` | add the *Groups* scope |
 | **Entra ID** | `https://login.microsoftonline.com/<tenant>/v2.0` | `groups` claim (object IDs - use an explicit name map) |
+| **Okta** | `https://<org>.okta.com/oauth2/default` | a `groups` claim on the authorization server, for the `groups` scope |
+| **Google** | `https://accounts.google.com` | none: Google sends no groups, so gate on pre-created accounts |
+
+The form's **Preset** fills these in - see [Configuring](configuration.md).
 
 ## Groups claim
 

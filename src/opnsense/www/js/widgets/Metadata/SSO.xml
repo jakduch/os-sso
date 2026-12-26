@@ -1,0 +1,33 @@
+<metadata>
+    <ssosessions>
+        <filename>SsoSessions.js</filename>
+        <link>/ui/sso/diagnostics</link>
+        <endpoints>
+            <endpoint>/api/sso/diagnostics/summary</endpoint>
+        </endpoints>
+        <translations>
+            <title>SSO</title>
+            <webgui>WebGUI sessions</webgui>
+            <vpn>VPN tunnels</vpn>
+            <portal>Portal clients</portal>
+            <failures>Refused in the last 24 h</failures>
+            <revocation_missed>Revocations that found no tunnel</revocation_missed>
+            <revalidation_failed>IdP not reachable to revalidate</revalidation_failed>
+            <nofailures>No refused login in the last 24 hours.</nofailures>
+            <login_failure>Login refused</login_failure>
+            <rate_limited>Rate limit reached</rate_limited>
+            <scim_auth_refused>SCIM request refused</scim_auth_refused>
+            <idp_unreachable>IdP unreachable</idp_unreachable>
+            <idp_down_since>down since %s</idp_down_since>
+            <cred_expired>expired</cred_expired>
+            <cred_days>expires in %d day(s)</cred_days>
+            <cred_client_secret>Client secret</cred_client_secret>
+            <cred_mtls_certificate>Mutual-TLS certificate</cred_mtls_certificate>
+            <cred_idp_certificate>IdP signing certificate</cred_idp_certificate>
+            <cred_idp_certificate_metadata>IdP signing certificate</cred_idp_certificate_metadata>
+            <cred_metadata_signing_certificate>Metadata signing certificate</cred_metadata_signing_certificate>
+            <cred_sp_certificate>SP certificate</cred_sp_certificate>
+            <cred_signer_certificate>Signer certificate</cred_signer_certificate>
+        </translations>
+    </ssosessions>
+</metadata>

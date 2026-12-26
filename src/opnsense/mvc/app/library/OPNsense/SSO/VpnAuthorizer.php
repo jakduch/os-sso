@@ -18,6 +18,29 @@ use OPNsense\Core\Backend;
  */
 final class VpnAuthorizer
 {
+    /** Device-flow and browser callers share the locked inspect, durable grant and verdict path. */
+    public static function grant(string $vpn, string $username, string $ip, string $provider, array $session): void
+    {
+        try {
+            self::authorize($vpn, $username, $ip, $provider, $session);
+        } catch (\Throwable $error) {
+            // Deny an unconsumed request promptly. If already consumed, authorize() has
+            // retained or revoked its durable grant; keep the original error.
+            try {
+                self::deny($vpn, $ip);
+            } catch (\Throwable $ignored) {
+            }
+            throw $error;
+        }
+    }
+
+    /** Refuse the tunnel now, rather than let the client wait for the timeout. */
+    public static function deny(string $vpn, string $ip): void
+    {
+        $sid = preg_replace('/[^a-f0-9]/', '', $vpn);
+        (new Backend())->configdpRun('sso vpn_verdict', [$sid, '0', $ip, '', ''], false, 10, 3);
+    }
+
     /**
      * @param string $vpn one-time VPN session id (hex)
      * @param string $username verified local username (for audit)
@@ -73,6 +96,7 @@ final class VpnAuthorizer
             'kind' => SessionRegistry::VPN,
             'username' => $username,
             'vpn_username' => $clientUsername,
+            'provider' => $provider,
         ] + $idpSession);
         if ($handle === null) {
             throw new \RuntimeException('VPN authorization refused: the grant could not be recorded');
@@ -83,7 +107,10 @@ final class VpnAuthorizer
 		if ($out !== $inspect) {
 			throw new \RuntimeException('VPN authorization failed: ' . $out);
 		}
-        syslog(LOG_NOTICE, sprintf("os-sso vpn: authorized tunnel for '%s' from %s", $username, $ip));
+        \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf("os-sso vpn: authorized tunnel for '%s' from %s", $username, $ip));
+        AuditLog::event('login_success', [
+            'service' => 'vpn', 'provider' => $provider, 'user' => $username, 'ip' => $ip,
+        ]);
         return $clientUsername;
     }
 

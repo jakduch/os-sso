@@ -28,9 +28,10 @@ cd "$(CDPATH= cd -- "$(dirname -- "$self")" && pwd)" || exit 1
 
 PORT="${SSO_GUI_PORT:-8443}"
 # The lab can be reached two ways: the NAT-forwarded port, or the host-only address
-# (test/Vagrantfile). SSO_GUI_URL picks; it must match the provider Base URL, or the
+# (test/Vagrantfile). SSO_GUI_URL picks, the host-only one by default (what
+# register-authservers.sh registers); it must match the provider Base URL, or the
 # callback lands on a different origin than the login and the session is not found.
-GUI="${SSO_GUI_URL:-https://localhost:$PORT}"
+GUI="${SSO_GUI_URL:-https://192.168.60.10}"
 IDP="${IDP:-keycloak}"
 PROVIDER="${SSO_PROVIDER:-keycloak}"
 IDP_USER="${IDP_USER:-kctest}"
@@ -78,8 +79,14 @@ echo ">>> case 1b: the authorization response names its issuer (RFC 9207)"
 vm "rm -f /var/db/os-sso/ratelimit/*.json" >/dev/null
 check "a response naming another issuer is refused" 400 \
     "$(login "$W/jar-iss1" --callback-param iss=https://evil.example/realms/opnsense)"
-check "a response with its iss stripped is refused" 400 \
-    "$(login "$W/jar-iss2" --callback-param iss=)"
+if [ "$IDP" = keycloak ]; then
+    check "a response with its iss stripped is refused" 400 \
+        "$(login "$W/jar-iss2" --callback-param iss=)"
+else
+    # Authentik does not advertise authorization_response_iss_parameter_supported, so
+    # under RFC 9207 a response without iss is what it sends, and is accepted.
+    echo "  SKIP iss stripped: $IDP does not advertise iss in its responses"
+fi
 
 # --- 2. the authorization request ---------------------------------------------
 echo ">>> case 2: authorization request parameters"
@@ -238,7 +245,7 @@ echo ">>> case 6: pre-auth rate limit"
 limited=0
 for _ in $(seq 1 66); do
     c=$(curl -sk -o /dev/null -w '%{http_code}' "$GUI/api/sso/oidc/login?provider=$PROVIDER")
-    [ "$c" = "400" ] && limited=$((limited+1))
+    [ "$c" = "429" ] && limited=$((limited+1))
 done
 [ "$limited" -gt 0 ] && ok "login throttled after the window filled ($limited refused of 66)" \
     || ko "no throttling observed"
@@ -469,6 +476,62 @@ if [ "$IDP" = "keycloak" ] && command -v docker >/dev/null; then
     kcadm update "clients/$KCID" -r opnsense -s frontchannelLogout=true \
         -s 'attributes."backchannel.logout.url"=' >/dev/null 2>&1
 fi
+
+# --- 10d. revalidation with the refresh token -----------------------------------------
+# Nothing tells the firewall when an account is disabled at the IdP: no logout token is
+# sent for that. The sweeper asks with the login's refresh token, and Keycloak refusing
+# it ends the session. An IdP it cannot reach must end nothing.
+if [ "$IDP" = "keycloak" ] && command -v docker >/dev/null; then
+    echo ">>> case 10d: sessions revalidated with the refresh token"
+    vm "php /home/vagrant/os-sso/test/vagrant/set_authserver.php $PROVIDER sso_revalidate_minutes=10" >/dev/null
+    vm "rm -f /var/db/os-sso/ratelimit/*.json" >/dev/null
+    check "login for the revalidation case" 302 "$(login "$W/jar-rv")"
+    check "its refresh token is recorded" "aged 1" "$(vm "php /home/vagrant/os-sso/test/vagrant/age_revalidation.php")"
+    # Captured, not piped into grep -q: under pipefail, grep leaving early fails the pipe.
+    SWEEP=$(vm "/usr/local/opnsense/scripts/OPNsense/SSO/expire_sessions.php")
+    case "$SWEEP" in *"revalidated 1 session(s): 0 revoked"*) ok "the IdP still stands behind it" ;;
+        *) ko "the first revalidation did not pass ($SWEEP)" ;; esac
+    is_live "$W/jar-rv" "and the session carries on"
+    kcadm update "users/$KCUSER" -r opnsense -s enabled=false >/dev/null 2>&1
+    vm "php /home/vagrant/os-sso/test/vagrant/age_revalidation.php" >/dev/null
+    SWEEP=$(vm "/usr/local/opnsense/scripts/OPNsense/SSO/expire_sessions.php")
+    case "$SWEEP" in *"1 revoked"*) ok "the account disabled at Keycloak is refused a refresh" ;;
+        *) ko "the revalidation revoked nothing ($SWEEP)" ;; esac
+    not_live "$W/jar-rv" "and the firewall session ends with it"
+    case "$(vm "grep cause=idp_revoked /var/log/audit/latest.log")" in
+        *event=session_revoked*) ok "the audit log says why" ;; *) ko "no idp_revoked in the audit log" ;; esac
+    kcadm update "users/$KCUSER" -r opnsense -s enabled=true >/dev/null 2>&1
+    vm "php /home/vagrant/os-sso/test/vagrant/set_authserver.php $PROVIDER sso_revalidate_minutes=" >/dev/null
+fi
+
+# --- 10e. step-up elevation ----------------------------------------------------------
+# A group marked elevated is never granted by an ordinary login, only by a step-up
+# (a fresh authentication at the IdP), and the sweeper takes it back at the end.
+echo ">>> case 10e: step-up elevation"
+vm "php /home/vagrant/os-sso/test/vagrant/add_group.php elevated-ops" >/dev/null
+vm "php /home/vagrant/os-sso/test/vagrant/set_authserver.php $PROVIDER sso_default_groups=elevated-ops sso_elevated_groups=elevated-ops sso_elevation_minutes=5" >/dev/null
+vm "rm -f /var/db/os-sso/ratelimit/*.json" >/dev/null
+check "an ordinary login" 302 "$(login "$W/jar-el")"
+case "$(vm "php /home/vagrant/os-sso/test/vagrant/dump_user.php $IDP_USER")" in
+    *elevated-ops*) ko "an ordinary login granted the elevated group" ;; *) ok "does not grant the elevated group" ;; esac
+case "$(curl -sk -o /dev/null -w '%{redirect_url}' "$GUI/api/sso/oidc/login?provider=$PROVIDER&stepup=1")" in
+    *prompt=login*) ok "a step-up asks the IdP for a new authentication" ;; *) ko "the step-up request has no prompt=login" ;; esac
+check "a step-up login" 302 "$(login "$W/jar-el2" --start-url "$GUI/api/sso/oidc/login?provider=$PROVIDER&stepup=1")"
+case "$(vm "php /home/vagrant/os-sso/test/vagrant/dump_user.php $IDP_USER")" in
+    *elevated-ops*) ok "grants it" ;; *) ko "the step-up did not grant the elevated group" ;; esac
+case "$(vm "grep event=elevation_granted /var/log/audit/latest.log | tail -1")" in
+    *"user=$IDP_USER"*groups=elevated-ops*) ok "and says so in the audit log" ;; *) ko "no elevation_granted in the audit log" ;; esac
+check "the elevation is due" "aged 1" "$(vm "php /home/vagrant/os-sso/test/vagrant/age_elevation.php $IDP_USER")"
+case "$(vm "/usr/local/opnsense/scripts/OPNsense/SSO/expire_sessions.php")" in
+    *"ended 1 elevation(s)"*) ok "the sweeper ends it" ;; *) ko "the sweeper ended no elevation" ;; esac
+case "$(vm "php /home/vagrant/os-sso/test/vagrant/dump_user.php $IDP_USER")" in
+    *elevated-ops*) ko "the account still holds the elevated group" ;; *) ok "and the account is out of the group" ;; esac
+check "a step-up is refused on a provider with nothing to elevate into" 400 \
+    "$(vm "php /home/vagrant/os-sso/test/vagrant/set_authserver.php $PROVIDER sso_elevated_groups=" >/dev/null; \
+       curl -sk -o /dev/null -w '%{http_code}' "$GUI/api/sso/oidc/login?provider=$PROVIDER&stepup=1")"
+# Back to the lab baseline (as case 5 leaves it): the next run's first cases need the
+# account in admins.
+vm "php /home/vagrant/os-sso/test/vagrant/set_authserver.php $PROVIDER sso_default_groups=admins sso_elevation_minutes=" >/dev/null
 
 # --- 11. service scoping --------------------------------------------------------
 # A provider narrowed to the portal must stop being a WebGUI door -- button and

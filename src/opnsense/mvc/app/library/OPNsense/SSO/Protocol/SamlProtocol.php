@@ -91,13 +91,16 @@ final class SamlProtocol implements ProtocolInterface
     /**
      * @param string $browserBinding SHA-256 of the value of the cookie the caller sets
      *        in this browser (bindingCookie()); '' to bind nothing (plain-HTTP GUI)
+     * @param string $stepUp a step-up: the account that started it, '*' when nobody
+     *        was signed in; '' for an ordinary login (StepUp)
      */
     public function beginLogin(
         string $returnUrl,
         string $vpn = '',
         string $cp = '',
         string $cpurl = '',
-        string $browserBinding = ''
+        string $browserBinding = '',
+        string $stepUp = ''
     ): array {
         $auth = new Saml2Auth($this->settings());
         // login() with stay=true returns the redirect URL instead of redirecting.
@@ -115,6 +118,7 @@ final class SamlProtocol implements ProtocolInterface
             "cp" => preg_replace('/[^0-9]/', '', $cp),
             "cpurl" => $cpurl,
             "bind" => $browserBinding,
+            "stepup" => $stepUp,
             "ts" => time(),
         ]);
 
@@ -395,25 +399,48 @@ final class SamlProtocol implements ProtocolInterface
      */
     public static function authnContexts(string $xml): array
     {
-        if ($xml === '') {
-            return [];
-        }
-        $doc = new \DOMDocument();
-        if (!@$doc->loadXML($xml, LIBXML_NONET | LIBXML_NSCLEAN)) {
-            return [];
-        }
         $out = [];
-        $nodes = $doc->getElementsByTagNameNS(
-            'urn:oasis:names:tc:SAML:2.0:assertion',
-            'AuthnContextClassRef'
-        );
-        for ($i = 0; $i < $nodes->length; $i++) {
-            $value = trim((string) $nodes->item($i)->textContent);
-            if ($value !== '' && !in_array($value, $out, true)) {
-                $out[] = $value;
+        foreach (self::authnStatements($xml) as $statement) {
+            $refs = $statement->getElementsByTagNameNS(self::NS_ASSERTION, 'AuthnContextClassRef');
+            for ($i = 0; $i < $refs->length; $i++) {
+                $value = trim((string) $refs->item($i)->textContent);
+                if ($value !== '' && !in_array($value, $out, true)) {
+                    $out[] = $value;
+                }
             }
         }
         return $out;
+    }
+
+    private const NS_ASSERTION = 'urn:oasis:names:tc:SAML:2.0:assertion';
+
+    /**
+     * The AuthnStatements of the one assertion php-saml validated.
+     *
+     * Only /samlp:Response/saml:Assertion -- php-saml checked there is exactly one, and
+     * that it is the signed element. The rest of the response is not signed unless the
+     * IdP signs messages, and its Extensions element takes foreign markup: searched as
+     * a whole, a statement the user wrote into their own response ("MFA, just now") was
+     * read before the IdP's. A statement anywhere else is refused, not ignored, so a
+     * response carrying one is not accepted on whichever copy happens to be read.
+     *
+     * @return \DOMElement[]
+     * @throws \RuntimeException when an AuthnStatement sits outside the assertion
+     */
+    private static function authnStatements(string $xml): array
+    {
+        $doc = $xml === '' ? null : self::parse($xml);
+        if ($doc === null || $doc->documentElement === null) {
+            return [];
+        }
+        $xpath = new \DOMXPath($doc);
+        $xpath->registerNamespace('samlp', 'urn:oasis:names:tc:SAML:2.0:protocol');
+        $xpath->registerNamespace('saml', self::NS_ASSERTION);
+        $ours = $xpath->query('/samlp:Response/saml:Assertion/saml:AuthnStatement');
+        if ($xpath->query('//saml:AuthnStatement')->length !== $ours->length) {
+            throw new \RuntimeException('SAML: the response carries an AuthnStatement outside its assertion');
+        }
+        return iterator_to_array($ours);
     }
 
     /**
@@ -454,19 +481,8 @@ final class SamlProtocol implements ProtocolInterface
      */
     private static function authnInstant(string $xml): ?int
     {
-        if ($xml === "") {
-            return null;
-        }
-        $doc = new \DOMDocument();
-        if (!@$doc->loadXML($xml, LIBXML_NONET | LIBXML_NSCLEAN)) {
-            return null;
-        }
-        $nodes = $doc->getElementsByTagNameNS(
-            "urn:oasis:names:tc:SAML:2.0:assertion",
-            "AuthnStatement",
-        );
-        for ($i = 0; $i < $nodes->length; $i++) {
-            $value = trim((string) $nodes->item($i)->getAttribute("AuthnInstant"));
+        foreach (self::authnStatements($xml) as $statement) {
+            $value = trim((string) $statement->getAttribute("AuthnInstant"));
             if ($value === "") {
                 continue;
             }
@@ -541,10 +557,18 @@ final class SamlProtocol implements ProtocolInterface
         $type = !empty($post['SAMLRequest']) ? 'SAMLRequest' : 'SAMLResponse';
         $raw = (string) ($post[$type] ?? '');
         $root = $type === 'SAMLRequest' ? 'LogoutRequest' : 'LogoutResponse';
-        $this->assertPostSloSigned($root, self::decodeMessage($raw));
+        $xml = self::decodeMessage($raw);
+        $this->assertPostSloSigned($root, $xml);
+        if ($type === 'SAMLRequest') {
+            // A genuine LogoutRequest captured once must not end the sessions again.
+            $this->guardLogoutReplay($xml);
+        }
 
         // php-saml reads the message off $_GET whatever the binding; give it the one we
-        // just verified, and nothing else from the body.
+        // just verified, and nothing else -- from the body or the query string. It looks
+        // at SAMLResponse before SAMLRequest, so a posted request with an unsigned
+        // ?SAMLResponse= beside it would have had the unsigned one processed.
+        unset($_GET['SAMLRequest'], $_GET['SAMLResponse'], $_GET['Signature'], $_GET['SigAlg']);
         $_GET[$type] = $raw;
         if (isset($post['RelayState'])) {
             $_GET['RelayState'] = (string) $post['RelayState'];
@@ -572,14 +596,62 @@ final class SamlProtocol implements ProtocolInterface
         }
         foreach ($this->idpCerts() as $cert) {
             try {
-                if (\OneLogin\Saml2\Utils::validateSign($xml, $cert, null, 'sha256', $path)) {
-                    return;
-                }
+                $valid = \OneLogin\Saml2\Utils::validateSign($xml, $cert, null, 'sha256', $path);
             } catch (\Throwable $e) {
-                // try the next certificate: an IdP mid key-rotation publishes several
+                $valid = false; // try the next certificate: an IdP mid key-rotation publishes several
+            }
+            if ($valid) {
+                // Valid -- but over what? Only the message itself will do.
+                self::assertSignatureCoversRoot($xml, $path, true);
+                return;
             }
         }
         throw new \RuntimeException('SAML SLO: the posted ' . $root . ' signature does not verify');
+    }
+
+    /**
+     * Require the signature at $signaturePath to cover the document it sits on.
+     *
+     * Utils::validateSign() checks that a valid signature sits at that position, not
+     * what it signs: xmlseclibs resolves a "#id" reference anywhere in the document.
+     * So a signature lifted from any element the IdP signed -- an assertion out of
+     * someone's own login -- verified on a message built around it, the original
+     * tucked into an Extensions element and everything read from the forged root
+     * (signature wrapping). php-saml makes the same check for a login response
+     * (validateSignedElements); this is it for what the plugin verifies itself.
+     *
+     * @param bool $soleSignature refuse a second signature anywhere in the document
+     *             (a logout message carries one; aggregate metadata may carry more)
+     * @throws \RuntimeException when the signature does not cover exactly the root
+     */
+    public static function assertSignatureCoversRoot(string $xml, string $signaturePath, bool $soleSignature): void
+    {
+        $doc = self::parse($xml);
+        $root = $doc->documentElement;
+        $signature = $root === null ? null : \OneLogin\Saml2\Utils::query($doc, $signaturePath)->item(0);
+        if ($signature === null) {
+            throw new \RuntimeException('SAML: no signature where the document must carry it');
+        }
+        $xpath = new \DOMXPath($doc);
+        $xpath->registerNamespace('ds', 'http://www.w3.org/2000/09/xmldsig#');
+        $references = $xpath->query('ds:SignedInfo/ds:Reference', $signature);
+        if ($references->length !== 1) {
+            throw new \RuntimeException('SAML: the signature must reference exactly one element');
+        }
+        $uri = (string) $references->item(0)->getAttribute('URI');
+        if ($uri !== '') { // '' is the whole document, which is the root
+            $id = (string) $root->getAttribute('ID');
+            if ($id === '' || $uri !== '#' . $id || str_contains($id, '"')) {
+                throw new \RuntimeException('SAML: the signature covers another element than the document itself');
+            }
+            $carriers = $xpath->query(sprintf('//*[@ID="%1$s" or @Id="%1$s" or @id="%1$s"]', $id));
+            if ($carriers->length !== 1) {
+                throw new \RuntimeException('SAML: more than one element carries the signed id');
+            }
+        }
+        if ($soleSignature && $xpath->query('//ds:Signature')->length !== 1) {
+            throw new \RuntimeException('SAML: the document carries more than one signature');
+        }
     }
 
     /** Every certificate this provider accepts an IdP signature from. @return string[] */
@@ -635,6 +707,11 @@ final class SamlProtocol implements ProtocolInterface
      */
     public function processSlo(string $requestId, bool $querySigned = true): array
     {
+        if (isset($_GET['SAMLRequest'], $_GET['SAMLResponse'])) {
+            // The toolkit reads the response and leaves the request alone: with both, the
+            // check below would be answered by one and the logout done by the other.
+            throw new \RuntimeException('SAML SLO: a request and a response in one message');
+        }
         if ($requestId === '' && !isset($_GET['SAMLRequest'])) {
             throw new \RuntimeException('SAML SLO: a LogoutResponse this session never asked for');
         }
@@ -648,6 +725,10 @@ final class SamlProtocol implements ProtocolInterface
             throw new \RuntimeException(
                 'SAML SLO failed: ' . implode(', ', $errors) . ' (' . $auth->getLastErrorReason() . ')'
             );
+        }
+        if ($querySigned && isset($_GET['SAMLRequest'])) {
+            // Only once it is known to be the IdP's: a forged one must not use up an ID.
+            $this->guardLogoutReplay((string) $auth->getLastRequestXML());
         }
         return [
             'redirect' => (string) $url,
@@ -687,7 +768,7 @@ final class SamlProtocol implements ProtocolInterface
         } catch (\Throwable $e) {
             // An encrypted NameID with no key, or a shape we cannot read: the local
             // logout below still happens, we just cannot widen it.
-            syslog(LOG_NOTICE, 'os-sso saml: cannot read the logout subject: ' . $e->getMessage());
+            \OPNsense\SSO\Syslog::write(LOG_NOTICE, 'os-sso saml: cannot read the logout subject: ' . $e->getMessage());
             return $empty;
         }
         return [
@@ -827,6 +908,25 @@ final class SamlProtocol implements ProtocolInterface
         @chmod($file, 0600);
     }
 
+    /**
+     * A signed LogoutRequest with no NotOnOrAfter has no known expiry. Retain its
+     * marker rather than applying the login-state TTL to logout replays.
+     */
+    private function guardLogoutReplay(string $xml): void
+    {
+        $request = self::parse($xml)->documentElement;
+        $id = (string) $request?->getAttribute('ID');
+        if ($id === '') {
+            throw new \RuntimeException('SAML: logout request has no ID');
+        }
+        $expiry = (string)$request?->getAttribute('NotOnOrAfter');
+        $until = $expiry === '' ? PHP_INT_MAX - self::CLOCK_SKEW : strtotime($expiry);
+        if ($until === false || $until <= 0) {
+            throw new \RuntimeException('SAML: logout request has an invalid expiry');
+        }
+        $this->guardAssertionReplay('logout|' . $id, $until);
+    }
+
     private function saveState(string $requestId, array $data): void
     {
         $this->sweepStale();
@@ -881,7 +981,7 @@ final class SamlProtocol implements ProtocolInterface
     {
         $attrs = $auth->getAttributes();
         $id = new NormalizedIdentity("");
-        $id->subject = (string) $auth->getNameId();
+        $id->subject = NormalizedIdentity::subject((string) $auth->getNameId());
         $groupsAttr = (string) ($this->cfg["groups_attribute"] ?? "groups");
 
         // The conventional friendly names cover Keycloak/Authentik out of the box,

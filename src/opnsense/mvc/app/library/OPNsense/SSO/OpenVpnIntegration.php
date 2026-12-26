@@ -20,11 +20,18 @@ use SimpleXMLElement;
  * generator emits every persisted value as a directive. The WebGUI therefore drops
  * our directives whenever an instance is saved. Reconciliation immediately before
  * OpenVPN generates its files restores the values without patching OPNsense core.
+ *
+ * An instance a profile lets go of -- disabled, deleted, deselected -- keeps the hook as
+ * long as nothing else authenticates it. The hook refuses a profile that is not in
+ * vpn.conf, so its logins fail; without it, the client certificate alone would do, and
+ * whoever edits the profiles would have turned the login off for the whole VPN.
  */
 final class OpenVpnIntegration
 {
     public const MANIFEST = '/usr/local/etc/sso/openvpn-instances.json';
     public const HOOK = '/usr/local/opnsense/scripts/OPNsense/SSO/auth-user-pass-verify.sh';
+
+    public const HELD_PROFILE = '__OS_SSO_HELD__';
 
     private const OPTIONAL_DIRECTIVE = 'auth-user-pass-optional';
 
@@ -32,20 +39,19 @@ final class OpenVpnIntegration
     /**
      * Reconcile config.xml and publish the runtime guard manifest under the same lock.
      *
-     * @return array{changed: bool, instances: array<string, array<string, string>>, errors: string[]}
+     * @return array{changed: bool, instances: array<string, array<string, string>>, held: string[], guard: array<string, array<string, string>>, errors: string[]}
      */
     public static function synchronize(string $manifestPath = self::MANIFEST): array
     {
         return ConfigLock::with(function () use ($manifestPath): array {
             $config = Config::getInstance();
-            [$desired, $blocked] = self::desiredInstances($config->object());
-            $manifest = self::manifest($desired + $blocked);
-            foreach ($blocked as $uuid => $profile) {
-                $manifest[$uuid]['blocked'] = '1';
-            }
-            // Publish every selected instance before reconciliation can fail.
-            self::writeManifest($manifest, $manifestPath);
-            $result = self::reconcile($config->object());
+            // The previously published manifest remembers a managed instance even
+            // when a core form save has stripped its hook from config.xml.
+            $previous = json_decode((string)@file_get_contents($manifestPath), true);
+            $previous = is_array($previous['instances'] ?? null) ? $previous['instances'] : [];
+            $result = self::reconcile($config->object(), $previous);
+            // Publish all valid, invalid and held selections before saving config.xml.
+            self::writeManifest($result['guard'], $manifestPath);
             if ($result['changed'] && $config->save() === false) {
                 throw new RuntimeException('OpenVPN integration could not save config.xml');
             }
@@ -62,11 +68,12 @@ final class OpenVpnIntegration
      * serializes concurrent writes and updates the guard manifest.
      *
      * Invalid selections are reported and left untouched, while independent valid
-     * instances are still reconciled.
+     * instances are still reconciled. "held" lists the instances no enabled profile
+     * covers any more, which keep the hook and so refuse every login.
      *
-     * @return array{changed: bool, instances: array<string, array<string, string>>, errors: string[]}
+     * @return array{changed: bool, instances: array<string, array<string, string>>, held: string[], guard: array<string, array<string, string>>, errors: string[]}
      */
-    public static function reconcile(SimpleXMLElement $config): array
+    public static function reconcile(SimpleXMLElement $config, array $previous = []): array
     {
         [$desired, $blocked, $errors] = self::desiredInstances($config);
         $instances = self::openVpnInstances($config);
@@ -100,12 +107,15 @@ final class OpenVpnIntegration
         }
 
         $changed = false;
+        $held = [];
+        $heldProfiles = [];
         foreach ($instances as $uuid => $instance) {
             if (isset($blocked[$uuid])) {
                 continue;
             }
             $original = self::flags($instance);
             $hadOwnedHook = false;
+            $wasManaged = isset($previous[$uuid]) && preg_match('/^[0-9a-f-]{36}$/D', $uuid) === 1;
             $flags = [];
             foreach ($original as $flag) {
                 if (self::isOwnedHook($flag)) {
@@ -114,15 +124,24 @@ final class OpenVpnIntegration
                 }
                 $flags[] = $flag;
             }
-            if ($hadOwnedHook) {
+            if (($hadOwnedHook || $wasManaged) && !isset($desired[$uuid])
+                && trim((string)($instance->authmode ?? '')) === '' && (string)($instance->role ?? '') === 'server') {
+                $held[] = $uuid;
+                $heldProfiles[$uuid] = self::HELD_PROFILE;
+                if (self::tokensEnabled($instance)) {
+                    $blocked[$uuid] = self::HELD_PROFILE;
+                    $errors[] = "Held OpenVPN instance '{$uuid}' enables auth-gen-token; clear Auth Token Lifetime";
+                }
+            }
+            if ($hadOwnedHook || $wasManaged) {
                 $flags = array_values(array_filter(
                     $flags,
                     static fn(string $flag): bool => $flag !== self::OPTIONAL_DIRECTIVE,
                 ));
             }
 
-            if (isset($desired[$uuid])) {
-                $flags[] = self::hookDirective($desired[$uuid]);
+            if (isset($desired[$uuid]) || isset($heldProfiles[$uuid])) {
+                $flags[] = self::hookDirective($desired[$uuid] ?? $heldProfiles[$uuid]);
                 $flags[] = self::OPTIONAL_DIRECTIVE;
             }
             $flags = array_values(array_unique($flags));
@@ -133,9 +152,15 @@ final class OpenVpnIntegration
             }
         }
 
+        $guard = self::manifest($desired + $heldProfiles + $blocked);
+        foreach ($blocked as $uuid => $profile) {
+            $guard[$uuid]['blocked'] = '1';
+        }
         return [
             'changed' => $changed,
             'instances' => self::manifest($desired),
+            'held' => $held,
+            'guard' => $guard,
             'errors' => array_values(array_unique($errors)),
         ];
     }
@@ -202,7 +227,7 @@ final class OpenVpnIntegration
                     $errors[] = "Invalid OpenVPN instance UUID '{$uuid}' in profile '{$name}'";
                     continue;
                 }
-                if (preg_match('/^[A-Za-z0-9_]{1,32}$/D', $name) !== 1) {
+                if (preg_match('/^[A-Za-z0-9_]{1,32}$/D', $name) !== 1 || $name === self::HELD_PROFILE) {
                     $errors[] = "Invalid os-sso OpenVPN profile name '{$name}'";
                     $blocked[$uuid] = $name;
                     unset($desired[$uuid]);
@@ -227,11 +252,7 @@ final class OpenVpnIntegration
                 continue;
             }
             $instance = $instances[$uuid];
-            $tokens = trim((string)($instance->{'auth-gen-token'} ?? '')) !== '';
-            foreach (self::flags($instance) as $flag) {
-                $tokens = $tokens || preg_match('/^(?:--)?auth-gen-token(?:\s|$)/', $flag) === 1;
-            }
-            if ($tokens) {
+            if (self::tokensEnabled($instance)) {
                 $errors[] = "OpenVPN instance '{$uuid}' enables auth-gen-token, which bypasses SSO revocation; "
                     . 'clear Auth Token Lifetime before using an SSO profile';
                 $blocked[$uuid] = $profile;
@@ -242,6 +263,19 @@ final class OpenVpnIntegration
         return [$desired, $blocked, array_values(array_unique($errors))];
     }
 
+
+    private static function tokensEnabled(SimpleXMLElement $instance): bool
+    {
+        if (trim((string)($instance->{'auth-gen-token'} ?? '')) !== '') {
+            return true;
+        }
+        foreach (self::flags($instance) as $flag) {
+            if (preg_match('/^(?:--)?auth-gen-token(?:\s|$)/', $flag) === 1) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     /** @return array<string, SimpleXMLElement> */
     private static function openVpnInstances(SimpleXMLElement $config): array

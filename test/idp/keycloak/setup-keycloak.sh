@@ -7,7 +7,7 @@ KC=(docker exec keycloak /opt/keycloak/bin/kcadm.sh)
 R=opnsense
 # The SP base URL the browser (and therefore the IdP) uses. Overridable because the
 # lab's forwarded WebGUI port is overridable -- see test/Vagrantfile SSO_GUI_PORT.
-SP_BASE="${SP_BASE:-https://localhost:8443}"
+SP_BASE="${SP_BASE:-https://192.168.60.10}"
 # os-sso gives every SAML server its own SP identity, so the EntityID/ACS/SLO all
 # carry ?provider=<auth server name>. Must match the name registered in OPNsense.
 SAML_PROVIDER="${SAML_PROVIDER:-keycloak-saml}"
@@ -36,7 +36,8 @@ fi
   -s "attributes.\"post.logout.redirect.uris\"=$SP_BASE/api/sso/oidc/loggedout" \
   -s frontchannelLogout=true \
   -s "attributes.\"frontchannel.logout.url\"=$SP_BASE/api/sso/oidc/frontchannel?provider=keycloak" \
-  -s 'attributes."frontchannel.logout.session.required"=true' 2>/dev/null || true
+  -s 'attributes."frontchannel.logout.session.required"=true' \
+  -s 'attributes."oauth2.device.authorization.grant.enabled"=true' 2>/dev/null || true
 SECRET=$("${KC[@]}" get "clients/$CID/client-secret" -r "$R" 2>/dev/null | grep -o '"value"[^,]*' | cut -d'"' -f4)
 echo "oidc_client_uuid=$CID"
 echo "oidc_client_secret=$SECRET"

@@ -60,6 +60,11 @@ if (is_file($vendor)) {
     require $vendor;
 }
 
+// Logins the suite performs are recorded in a scratch file, never in the state directory
+// of the machine running it.
+\OPNsense\SSO\LastLogin::$file = tempnam(sys_get_temp_dir(), 'sso-unit-lastlogin');
+register_shutdown_function(fn() => @unlink((string)\OPNsense\SSO\LastLogin::$file));
+
 /* ---------------------------------------------------------------- harness */
 
 final class T
@@ -131,6 +136,27 @@ function throws(callable $fn, string $needle, string $label): void
             return;
         }
         T::ko($label, sprintf('threw, but the message was "%s" (wanted "%s")', $e->getMessage(), $needle));
+        return;
+    }
+    T::ko($label, 'did not throw');
+}
+
+/**
+ * Like throws(), for a refusal more than one layer may make first -- ours, or a
+ * dependency's own check that a newer release added -- each with its own message.
+ */
+function throwsOneOf(callable $fn, array $needles, string $label): void
+{
+    try {
+        $fn();
+    } catch (\Throwable $e) {
+        foreach ($needles as $needle) {
+            if (stripos($e->getMessage(), $needle) !== false) {
+                T::ok($label);
+                return;
+            }
+        }
+        T::ko($label, sprintf('threw, but the message was "%s" (wanted one of "%s")', $e->getMessage(), implode('", "', $needles)));
         return;
     }
     T::ko($label, 'did not throw');

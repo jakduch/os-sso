@@ -99,10 +99,15 @@ class Backend
     public static array $calls = [];
     public static array $responses = [];
     public static ?\Closure $observer = null;
+    /** What the next calls of an action answer, by action name (test seam). */
+    public static array $answers = [];
 
     public function configdpRun($action, $params = [], $detach = false)
     {
         self::$calls[] = [(string)$action, (array)$params];
+        if (array_key_exists((string)$action, self::$answers)) {
+            return self::$answers[(string)$action];
+        }
         if (self::$observer !== null) {
             (self::$observer)((string)$action, (array)$params);
         }
@@ -351,4 +356,18 @@ final class Tree
         $group = self::group($root, $name);
         return $group === null ? [] : \OPNsense\SSO\GroupMembers::uids($group);
     }
+}
+
+namespace OPNsense\Auth;
+
+/**
+ * Core's local-database authenticator and connector contract, as far as the SSO server
+ * types need them to load: their forms (getConfigurationOptions) are checked here.
+ */
+interface IAuthConnector
+{
+}
+
+class Local
+{
 }

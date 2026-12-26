@@ -60,9 +60,9 @@ try {
     if (in_array('--repair-running', $argv, true)) {
         // A previous event may already have repaired config.xml. Always inspect
         // generated files, even when this reconciliation reports changed=0.
-        $runtime = (new OpenVpnRuntime())->repair($result['instances']);
+        $runtime = (new OpenVpnRuntime())->repair(array_filter($result['guard'], static fn(array $settings): bool => ($settings['blocked'] ?? '') !== '1'));
         foreach ($runtime['restarted'] as $uuid) {
-            syslog(LOG_NOTICE, 'os-sso: restarted OpenVPN instance missing the managed verifier: ' . $uuid);
+            \OPNsense\SSO\Syslog::write(LOG_NOTICE, 'os-sso: restarted OpenVPN instance missing the managed verifier: ' . $uuid);
         }
     }
     $errors = array_map(
@@ -70,14 +70,15 @@ try {
         array_merge($result['errors'], $runtime['errors']),
     );
     printf(
-        "%s: changed=%d managed=%d%s\n",
+        "%s: changed=%d managed=%d held=%d%s\n",
         $errors === [] ? 'OK' : 'PARTIAL',
         $result['changed'] ? 1 : 0,
         count($result['instances']),
+        count($result['held']),
         $errors === [] ? '' : '; ' . implode(' | ', $errors),
     );
 } catch (Throwable $exception) {
-    syslog(LOG_ERR, 'os-sso: OpenVPN integration failed: ' . $exception->getMessage());
+    \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso: OpenVPN integration failed: ' . $exception->getMessage());
     fwrite(STDERR, 'ERROR: ' . $exception->getMessage() . "\n");
     exit(1);
 } finally {

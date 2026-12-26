@@ -107,6 +107,12 @@ An existing server is left alone by default -- the suites write their own settin
 these (SCIM token, service scope, session lifetime) and recreating one mid-run discards
 them. `FORCE=1` replaces it instead.
 
+`e2e/run-all.sh` does the last three steps itself when they are missing: an IdP with no
+provider is provisioned and re-registered with `FORCE=1` (its new secret and keys), the
+firewall's cached metadata and keys are dropped, and a firewall missing a server gets it.
+Keycloak keeps its database in the `keycloak-data` volume, so a restart no longer loses
+the realm; `docker volume rm keycloak_keycloak-data` starts it from scratch.
+
 ### Building the FreeBSD 15 box
 
 `puzzle/opnsense` stops at 26.1 (FreeBSD 14, php83), so the php85 side of the matrix
@@ -134,6 +140,8 @@ SP_BASE=https://192.168.60.10 bash keycloak/setup-keycloak.sh
 ### One origin, end to end
 
 `SP_BASE`, the auth server's **Base URL** and `SSO_GUI_URL` must all be the same string.
+Every script defaults to the host-only `https://192.168.60.10`; set all three together
+if the lab lives elsewhere.
 The OIDC/SAML anti-replay material (state, nonce, PKCE) lives in a session cookie, so a
 login started on one origin with a callback landing on another will not find it.
 
@@ -158,7 +166,8 @@ e2e/oidc.sh                                    # or one suite on its own
 | `saml.sh` | host | 29 | per-provider EntityID/ACS/SLO, assertion replay, IdP-initiated (off/on/off - Keycloak only), POST binding, metadata import, SLO |
 | `portal.sh` | host | 11 | a captive client signing in, being authorized in its zone, and being disconnected again when its grant is revoked |
 | `vpn-client.sh` | host | 5 | a real OpenVPN client: deferred auth, WEB_AUTH url, tunnel up after the browser login |
-| `scim.sh` | host | 60 | discovery, bearer + source gate, user lifecycle, filters, the four refusals, group creation for a provider allowed to, session revocation on deactivate, and Authentik's real SCIM client |
+| `scim.sh` | host | 77 | discovery, bearer + source gate, user lifecycle, filters, the four refusals, group creation for a provider allowed to, session revocation on deactivate, Authentik's real SCIM client, and the push of each change to the HA peer (a stand-in XML-RPC peer on the host, `lib/fake_ha_peer.py`: users and groups only, a burst as one push, a peer that is down retried, nothing when users and groups are not synchronised; then core's real `/xmlrpc.php` as the peer, reached through `lib/tcp_relay.py` on the host since core refuses a call from the firewall's own address: it merges the sections, and refuses wrong credentials) |
+| `features.sh` | host | 81 | the servers API (ACL, masked secrets, a server added through it that a real login uses, change and delete audited), expiring credentials (audit log once a day, dashboard summary, a SAML certificate's end date), unused accounts (a real login recorded, the sweeper disabling past the limit and ending the session, the next login enabling it again), e-mail domains (the login-page box, routing with `login_hint` (Keycloak prefills its form with it; Authentik ignores it), the whole ceremony from the box, the portal's endpoint), IdP reachability (a provider refusing connections reported down after two probes, once, on the dashboard and diagnostics, then recovered against the real IdP) - either IdP |
 | `jwt.sh` | VM | 24 | source gate, signature/aud, `iat`, max-age, single-use, group mapping, explicit token typing |
 | `cp.sh` | VM | 8 | the authorizer gates, CORS scoping, and a real configd allow |
 | `vpn.sh` | VM | 30 | the hook and the verdict writer, profile resolution, IP binding, single-use session ids, username enforcement, the common name a revocation kills, stale-session sweep |
@@ -187,5 +196,7 @@ Three failure modes that look like plugin bugs and are not:
   the *next* run with a TLS handshake error. `cp.sh` and `portal.sh` disable their zones on
   the way out; `vagrant/disable_cp_zones.php` does it by hand.
 - **Leftover account state.** `scim.sh` and the deprovisioning cases deliberately disable
-  accounts. `vagrant/reset_sso_users.php` puts them back; `run-all.sh` does not, so a suite
-  run on its own after another may find a disabled user.
+  accounts, and a binding one suite leaves is refused by the next: `kctest` is an
+  administrator, and once the OIDC provider holds it the SAML provider may not claim it
+  on a username match. `run-all.sh` runs `vagrant/reset_sso_users.php` before every
+  suite; run it by hand before a suite started on its own.

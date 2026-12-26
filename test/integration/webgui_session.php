@@ -54,6 +54,8 @@ try {
 		$result['accepted'] = false;
 		$result['error'] = $error->getMessage();
 	}
+	$result['reloads'] = \OPNsense\Core\Config::$reloads;
+	$result['locks'] = \OPNsense\Core\Config::$locks;
 	$result['username'] = $_SESSION['Username'] ?? '';
 	$result['active'] = session_status() === PHP_SESSION_ACTIVE;
 	$result['rotated'] = session_id() !== '' && session_id() !== $oldId;

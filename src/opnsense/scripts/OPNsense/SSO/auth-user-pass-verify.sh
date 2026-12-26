@@ -35,7 +35,7 @@ case "$PROFILE" in
         exit 1
         ;;
 esac
-if [ -z "$PROFILE" ]; then
+if [ -z "$PROFILE" ] || [ "$PROFILE" = "__OS_SSO_HELD__" ]; then
     echo "os-sso vpn: no enabled web-auth profile in $CONF" >&2
     exit 1
 fi
@@ -43,7 +43,7 @@ fi
 # Resolve PROFILE_<name>_* into the plain names the rest of the script uses. eval
 # rather than ${!var}: this is /bin/sh, and the name has already been reduced to
 # letters, digits and underscores above.
-for field in PROTOCOL PROVIDER PROVIDER_ENC HOST TIMEOUT ENFORCE_USERNAME; do
+for field in PROTOCOL PROVIDER PROVIDER_ENC HOST TIMEOUT ENFORCE_USERNAME DEVICE_FLOW; do
     eval "$field=\"\${PROFILE_${PROFILE}_${field}:-}\""
 done
 PROTOCOL="${PROTOCOL:-oidc}"   # oidc | saml
@@ -80,16 +80,29 @@ esac
 # Capture the client-supplied name before sending anyone through the browser. With
 # identity binding enabled, an empty name can never become a safe OpenVPN common name,
 # and discovering that only after MFA wastes the login and obscures the real error.
-CLAIMED_USER=$(printf '%s' "${username:-}" | tr -d '\r\n' | tr -cd '\40-\176')
+# Printable ASCII and every byte above it: a name with an accent has to stay that name, or
+# neither the username rule nor a later revocation would recognise it.
+CLAIMED_USER=$(printf '%s' "${username:-}" | LC_ALL=C tr -cd '\40-\176\200-\377')
 if [ "$ENFORCE_USERNAME" = "1" ] && [ -z "$CLAIMED_USER" ]; then
     echo "os-sso vpn: username binding is enabled but the client sent no username" >&2
     exit 1
 fi
 
 # The client must advertise web-auth SSO capability, else there is no browser to
-# drive -- deny rather than hang.
+# drive -- deny rather than hang. A client that can only show a text challenge
+# (crtext: a headless OpenVPN 2.6 with "setenv IV_SSO crtext") gets the device flow
+# instead, when the profile offers it: a code to enter at the IdP on any other device.
+METHOD=webauth
 case "${IV_SSO:-}" in
     *webauth*) ;;
+    *crtext*)
+        if [ "${DEVICE_FLOW:-0}" = "1" ] && [ "$PROTOCOL" = "oidc" ]; then
+            METHOD=device
+        else
+            echo "os-sso vpn: client has no webauth capability and the profile offers no device flow (IV_SSO=${IV_SSO})" >&2
+            exit 1
+        fi
+        ;;
     *) echo "os-sso vpn: client has no webauth capability (IV_SSO=${IV_SSO:-none})" >&2; exit 1 ;;
 esac
 
@@ -120,7 +133,12 @@ chmod 700 "$STATE_DIR" || { echo "os-sso vpn: cannot secure $STATE_DIR" >&2; exi
 # in the plugin with no expiry of its own. Anything older than the web-auth timeout
 # can no longer be completed: OpenVPN has long dropped the handshake it belonged to.
 # Also collects any ".$$" work file a verdict left behind if it was killed mid-write.
-find "$STATE_DIR" -type f -mmin "+$((TIMEOUT / 60 + 2))" -delete 2>/dev/null || true
+# The directory is shared by every profile, so the age is the longest timeout any of
+# them may have (the GUI caps it at 900s), not this profile's: a 60s profile must not
+# sweep away a login still pending on a 900s one.
+SWEEP_AFTER=900
+[ "$TIMEOUT" -le "$SWEEP_AFTER" ] || SWEEP_AFTER=$TIMEOUT
+find "$STATE_DIR" -type f -mmin "+$((SWEEP_AFTER / 60 + 2))" -delete 2>/dev/null || true
 
 # One-time, unguessable session id mapped to this attempt's control file, the
 # client's source IP and the username it asked for. The web callback resolves +
@@ -153,8 +171,30 @@ fi
     # any other one. The WEB_AUTH url is in the client's hands, and its provider=
     # parameter is easily changed to a provider this profile does not use.
     printf '%s\n' "$(sha256_of "$PROVIDER")"
+    # And the certificate's common name. Without username-as-common-name it is the name
+    # OpenVPN knows the tunnel by, so a revocation has to be able to kill it by it.
+    printf '%s\n' "$(printf '%s' "${common_name:-}" | LC_ALL=C tr -cd '\40-\176\200-\377')"
 } > "$STATE_DIR/$SID"
 chmod 600 "$STATE_DIR/$SID" || { rm -f "$STATE_DIR/$SID"; echo "os-sso vpn: cannot secure session file" >&2; exit 1; }
+
+if [ "$METHOD" = "device" ]; then
+    # Ask the IdP for a device code, show it through the client's challenge text, and
+    # leave a detached poller to write the verdict once the user has answered at the
+    # IdP. The text asks for no response (no R flag): approving at the IdP is the answer.
+    FLOW=/usr/local/opnsense/scripts/OPNsense/SSO/device_flow.php
+    if ! CHALLENGE=$(/usr/local/bin/php "$FLOW" start "$SID" "$PROVIDER" "$TIMEOUT"); then
+        rm -f "$STATE_DIR/$SID"
+        echo "os-sso vpn: could not start a device authorization at '$PROVIDER'" >&2
+        exit 1
+    fi
+    /usr/sbin/daemon -f /usr/local/bin/php "$FLOW" poll "$SID"
+    {
+        printf '%s\n' "$TIMEOUT"
+        printf 'crtext\n'
+        printf 'CR_TEXT:E:%s\n' "$CHALLENGE"
+    } > "$auth_pending_file"
+    exit 2
+fi
 
 # Defer and point the client at the browser SSO login.
 {

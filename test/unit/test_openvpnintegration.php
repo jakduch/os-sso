@@ -115,8 +115,9 @@ $tree = vpnTree(
 	[vpnProfile('staff', VPN_UUID_B)],
 	[vpnInstance(VPN_UUID_A, "float,{$owned}"), vpnInstance(VPN_UUID_B, 'client-to-client')],
 );
-OpenVpnIntegration::reconcile($tree);
-eq(['float'], vpnFlags($tree, VPN_UUID_A), 'moving a profile removes directives from its old instance');
+$result = OpenVpnIntegration::reconcile($tree);
+eq(3, count(vpnFlags($tree, VPN_UUID_A)), 'moving a profile leaves its old instance refusing logins, not open to a certificate alone');
+eq([VPN_UUID_A], $result['held'], 'and says so');
 eq(
 	[
 		'client-to-client',
@@ -129,8 +130,30 @@ eq(
 
 $tree = vpnTree([vpnProfile('staff', VPN_UUID_A, '0')], [vpnInstance(VPN_UUID_A, $owned)]);
 $result = OpenVpnIntegration::reconcile($tree);
-eq([], vpnFlags($tree, VPN_UUID_A), 'disabling a profile removes the managed directives');
+$heldHook = 'auth-user-pass-verify "' . OpenVpnIntegration::HOOK . ' ' . OpenVpnIntegration::HELD_PROFILE . '" via-file,auth-user-pass-optional';
+eq($heldHook, implode(',', vpnFlags($tree, VPN_UUID_A)), 'disabling replaces the hook by a dedicated rejecting profile');
+truthy($result['changed'], 'the new held directive is saved');
+eq(OpenVpnIntegration::HELD_PROFILE, $result['guard'][VPN_UUID_A]['profile'], 'held instance is always supervised');
+falsy(OpenVpnIntegration::reconcile($tree)['changed'], 'the held directive is idempotent');
 eq([], $result['instances'], 'a disabled profile is absent from the managed instance list');
+eq([VPN_UUID_A], $result['held'], 'and its instance is reported as held');
+
+$tree = vpnTree([], [vpnInstance(VPN_UUID_A, "float,{$owned}")]);
+eq([VPN_UUID_A], OpenVpnIntegration::reconcile($tree)['held'], 'so is one whose profile was deleted');
+
+$tree = vpnTree([], [vpnInstance(VPN_UUID_A, "float,{$owned}", 'Local Database')]);
+$result = OpenVpnIntegration::reconcile($tree);
+eq(['float'], vpnFlags($tree, VPN_UUID_A), 'once core authenticates the instance, the directives go');
+eq([], $result['held'], 'and nothing is held');
+
+$tree = vpnTree([vpnProfile('contractors')], [vpnInstance(VPN_UUID_A, $owned)]);
+$result = OpenVpnIntegration::reconcile($tree);
+truthy(str_contains(vpnFlags($tree, VPN_UUID_A)[0], ' contractors"'), 'another profile takes a held instance over');
+eq([], $result['held'], 'which is then managed again');
+
+$tree = vpnTree([vpnProfile('draft', VPN_UUID_A, '0')], [vpnInstance(VPN_UUID_A)]);
+$result = OpenVpnIntegration::reconcile($tree);
+eq([['float'], []], [vpnFlags($tree, VPN_UUID_A), $result['held']], 'a profile never applied touches nothing');
 
 T::group('OpenVpnIntegration: refusing ambiguous or unsafe ownership');
 
@@ -270,3 +293,27 @@ if (stateDirUsable()) {
 		unlink($manifestPath);
 	}
 }
+
+T::group('OpenVPN hook: pending logins outlive the shortest profile');
+
+// Every profile shares the hook's state directory, so the sweep has to wait for the
+// longest timeout the GUI allows, whichever profile happens to run it.
+$hook = (string)file_get_contents(__DIR__ . '/../../src/opnsense/scripts/OPNsense/SSO/auth-user-pass-verify.sh');
+$model = (string)file_get_contents(__DIR__ . '/../../src/opnsense/mvc/app/models/OPNsense/SSO/Settings.xml');
+preg_match('/^SWEEP_AFTER=(\d+)$/m', $hook, $sweep);
+preg_match('#<timeout type="IntegerField">.*?<MaximumValue>(\d+)</MaximumValue>#s', $model, $max);
+truthy(isset($sweep[1], $max[1]) && (int)$sweep[1] >= (int)$max[1], 'the sweep waits at least the longest timeout a profile may set');
+falsy(str_contains($hook, '-mmin "+$((TIMEOUT'), 'and not the current profile\'s');
+
+T::group('OpenVpnIntegration: a core form save cannot remove held authentication');
+$tree = vpnTree([vpnProfile('staff', VPN_UUID_A, '0')], [vpnInstance(VPN_UUID_A)]);
+$result = OpenVpnIntegration::reconcile($tree, [VPN_UUID_A => ['profile' => 'staff']]);
+eq([VPN_UUID_A], $result['held'], 'the prior manifest remembers the managed instance');
+truthy(str_contains(implode(',', vpnFlags($tree, VPN_UUID_A)), OpenVpnIntegration::HELD_PROFILE), 'the rejecting hook is restored after a form save');
+eq(OpenVpnIntegration::HELD_PROFILE, $result['guard'][VPN_UUID_A]['profile'], 'held instance remains in the guard');
+$tree = vpnTree([], [vpnInstance(VPN_UUID_A) + ['auth-gen-token' => '0']]);
+$result = OpenVpnIntegration::reconcile($tree, [VPN_UUID_A => ['profile' => 'staff']]);
+eq('1', $result['guard'][VPN_UUID_A]['blocked'], 'held instance cannot restart with native auth tokens');
+$tree = vpnTree([], [vpnInstance(VPN_UUID_A, 'float', 'Local Database')]);
+$result = OpenVpnIntegration::reconcile($tree, [VPN_UUID_A => ['profile' => 'staff']]);
+eq([], $result['guard'], 'explicit native authentication releases the guard ownership');

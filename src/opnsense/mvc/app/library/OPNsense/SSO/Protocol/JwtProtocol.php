@@ -26,7 +26,7 @@ use OPNsense\SSO\TokenType;
  * verifies is NOT enough -- without the source gate anyone could forge the header.
  *
  * Hard rules:
- *   - Asymmetric algorithms only (RS256/ES256/PS256...). A symmetric "HS" alg with a
+ *   - Asymmetric algorithms only (RS256/ES256/EdDSA...). A symmetric "HS" alg with a
  *     public verification key is the classic alg-confusion takeover -- refused here.
  *   - `iss` and `aud` are pinned; `exp`/`nbf` enforced by firebase/php-jwt.
  */
@@ -49,6 +49,23 @@ final class JwtProtocol
     private int $maxAge;
     /** accept each token only once within its remaining lifetime */
     private bool $singleUse;
+
+    /** The protocol as a JWT authentication server is configured (OPNsense\Auth\SsoJwt). */
+    public static function forServer(object $auth): self
+    {
+        return new self([
+            'issuer' => $auth->ssoJwtIssuer,
+            'audience' => $auth->ssoJwtAudience,
+            'jwks_url' => $auth->ssoJwtJwksUrl,
+            'public_key' => $auth->ssoJwtPublicKey,
+            'algorithms' => (array)$auth->ssoJwtAlgorithms,
+            'leeway' => $auth->ssoJwtClockSkew,
+            'max_age' => $auth->ssoJwtMaxAge,
+            'single_use' => $auth->ssoJwtSingleUse,
+            'username_claim' => $auth->ssoUsernameClaim,
+            'groups_claim' => $auth->ssoGroupsClaim,
+        ]);
+    }
 
     public function __construct(array $cfg)
     {
@@ -222,7 +239,7 @@ final class JwtProtocol
     private function toIdentity(array $claims): NormalizedIdentity
     {
         $id = new NormalizedIdentity('');
-        $id->subject = self::scalarClaim($claims['sub'] ?? '');
+        $id->subject = NormalizedIdentity::subject(self::scalarClaim($claims['sub'] ?? ''));
         $id->username = self::scalarClaim(ClaimPath::get($claims, $this->usernameClaim));
         $id->email = self::scalarClaim($claims['email'] ?? '');
         $id->emailVerified = filter_var($claims['email_verified'] ?? false, FILTER_VALIDATE_BOOL);
@@ -273,7 +290,7 @@ final class JwtProtocol
         try {
             $f = $this->cacheFile($key);
         } catch (\RuntimeException $e) {
-            syslog(LOG_WARNING, 'os-sso jwt: cache disabled: ' . $e->getMessage());
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso jwt: cache disabled: ' . $e->getMessage());
             return;
         }
         @file_put_contents($f, json_encode($data), LOCK_EX);

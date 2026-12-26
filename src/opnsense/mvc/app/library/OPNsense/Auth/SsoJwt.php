@@ -23,13 +23,16 @@ class SsoJwt extends Local implements IAuthConnector
     public $ssoJwtPublicKey = null;
     // Common asymmetric algorithms supported out-of-the-box (the verifier rejects
     // symmetric HS*/none regardless). RS256 stays first: it is the default applied
-    // to JWKS keys lacking an "alg" and to a static PEM key. PS384/PS512/ES512 are
-    // not in the vendored firebase/php-jwt and so are intentionally absent.
-    public $ssoJwtAlgorithms = ['RS256', 'RS384', 'RS512', 'PS256', 'ES256', 'ES384', 'EdDSA'];
+    // to JWKS keys lacking an "alg" and to a static PEM key. PS* is absent: php-jwt
+    // verifies it only with phpseclib, which is not shipped (JwkSet::UNVERIFIABLE).
+    public $ssoJwtAlgorithms = ['RS256', 'RS384', 'RS512', 'ES256', 'ES384', 'EdDSA'];
     public $ssoJwtClockSkew = 60;
     public $ssoJwtMaxAge = 0;
     public $ssoJwtSingleUse = false;
     public $ssoJwtTrustedProxies = [];
+    public $ssoApiExchange = false;
+    public $ssoApiUsers = null;
+    public $ssoApiKeyMinutes = 0;
     public $ssoUsernameClaim = 'preferred_username';
     public $ssoGroupsClaim = 'groups';
     public $ssoSessionLifetime = 0;
@@ -73,6 +76,7 @@ class SsoJwt extends Local implements IAuthConnector
             'sso_login_redirect' => 'ssoLoginRedirect',
             'sso_group_map' => 'ssoGroupMap',
             'sso_scim_token' => 'ssoScimToken',
+            'sso_api_users' => 'ssoApiUsers',
         ];
         foreach ($map as $k => $prop) {
             if (!empty($config[$k]) && property_exists($this, $prop)) {
@@ -80,6 +84,8 @@ class SsoJwt extends Local implements IAuthConnector
             }
         }
         $this->ssoServices = \OPNsense\SSO\ServiceScope::parse($config['sso_services'] ?? '');
+        $this->ssoApiExchange = !empty($config['sso_api_exchange']);
+        $this->ssoApiKeyMinutes = max(0, (int)($config['sso_api_key_minutes'] ?? 0));
         $this->ssoCreateUsers = !empty($config['sso_create_users']);
         $this->ssoStrictBinding = !empty($config['sso_strict_binding']);
         $this->ssoScimEnabled = !empty($config['sso_scim_enabled']);
@@ -134,14 +140,21 @@ class SsoJwt extends Local implements IAuthConnector
                     . '(REMOTE_ADDR), never a forwardable header -- so list the IP that actually '
                     . 'connects to the firewall. If another reverse proxy sits in front of the WebGUI, '
                     . 'this must be that proxy IP, and that proxy must strip the JWT header from '
-                    . 'untrusted clients.'),
+                    . 'untrusted clients. May stay empty on a server used only for the API token '
+                    . 'exchange: the exchange does not read this header, and an empty list lets no '
+                    . 'source sign in to the WebGUI with it.'),
                 'type' => 'text',
-                'validate' => fn($v) => !empty($v) && \OPNsense\SSO\SourceGate::isValidList((string)$v)
-                    ? [] : [gettext('At least one valid trusted proxy IP/CIDR is required.')],
+                // Empty is permitted for an explicit body-token exchange only.
+                // A supplied list must still consist of valid IPs/CIDRs.
+                'validate' => fn($v) => ((trim((string)$v) !== '' && \OPNsense\SSO\SourceGate::isValidList((string)$v))
+                    || (trim((string)$v) === '' && !empty($_POST['sso_api_exchange']))) ? []
+                    : [gettext('At least one valid trusted proxy IP/CIDR is required, unless the server '
+                        . 'is used for the API token exchange.')],
             ],
             'sso_jwt_header' => [
                 'name' => gettext('JWT header'),
-                'help' => gettext('Request header carrying the token (e.g. X-Auth-Request-Jwt or Authorization).'),
+                'help' => gettext('Request header carrying the token (e.g. X-Auth-Request-Jwt or Authorization). '
+                    . 'Only this header is read.'),
                 'type' => 'text',
                 'default' => 'X-Auth-Request-Jwt',
             ],
@@ -161,8 +174,8 @@ class SsoJwt extends Local implements IAuthConnector
             ],
             'sso_jwt_algorithms' => [
                 'name' => gettext('Algorithms'),
-                'help' => gettext('Comma separated, asymmetric only (RS256/ES256/PS256...). Symmetric HS* is '
-                    . 'rejected.'),
+                'help' => gettext('Comma separated, asymmetric only (RS256/ES256/EdDSA...). Symmetric HS* and '
+                    . 'RSA-PSS (PS*) are rejected.'),
                 'type' => 'text',
                 'default' => join(',', $this->ssoJwtAlgorithms),
             ],
@@ -190,6 +203,34 @@ class SsoJwt extends Local implements IAuthConnector
                     . 'signer sets one). Enable when the proxy mints a fresh token per login. Leave off if it '
                     . 'reuses one token for the whole session -- the second login would be refused.'),
                 'type' => 'checkbox',
+            ],
+            'sso_api_exchange' => [
+                'name' => gettext('API token exchange'),
+                'help' => gettext('Let a workload trade a JWT this provider verifies (a GitHub Actions or GitLab '
+                    . 'OIDC token, a Kubernetes service account token, an IdP client_credentials token) for a '
+                    . 'short-lived OPNsense API key: POST provider and subject_token to /api/sso/token/exchange. '
+                    . 'The key belongs to the local account the API rules below name, and is deleted when its '
+                    . 'time is up. Independent of the forward-auth login: a provider used only for this can '
+                    . 'leave the trusted proxies empty.'),
+                'type' => 'checkbox',
+            ],
+            'sso_api_users' => [
+                'name' => gettext('API rules'),
+                'help' => gettext('Which token becomes which local account, first match wins: "repository=acme/infra '
+                    . '& ref=refs/heads/main => ci-deploy; sub=svc-backup => backup-api". Rules separated by ";", '
+                    . 'conditions by "&", all must hold; values are shell patterns (* and ?) matched against the '
+                    . 'claim at that (dotted) path. The account must exist and be enabled; root is never handed '
+                    . 'out. Its privileges are what the key can do: give each workload an account of its own.'),
+                'type' => 'text',
+                'validate' => fn($v) => \OPNsense\SSO\ApiTokenExchange::validate((string)$v),
+            ],
+            'sso_api_key_minutes' => [
+                'name' => gettext('API key lifetime (minutes)'),
+                'help' => gettext('How long an exchanged key works. Empty = 15, at most 1440. The sweeper deletes '
+                    . 'expired keys every 10 minutes, so a key may outlive this by up to 10 minutes.'),
+                'type' => 'text',
+                'validate' => fn($v) => trim((string)$v) === '' || ctype_digit(trim((string)$v))
+                    ? [] : [gettext('API key lifetime must be a whole number of minutes.')],
             ],
             'sso_username_claim' => [
                 'name' => gettext('Username claim'),
@@ -255,6 +296,18 @@ class SsoJwt extends Local implements IAuthConnector
                     . 'not deleted. Needs a required-groups list to be of any use.'),
                 'type' => 'checkbox',
             ],
+            'sso_inactive_days' => [
+                'name' => gettext('Disable accounts unused for (days)'),
+                'help' => gettext('0 or empty = off. The scheduled sweeper disables an account this provider '
+                    . 'created at a login once nobody has signed in to it through SSO for that many days - '
+                    . 'useful without SCIM, where nothing else tells the firewall that a person left. Never '
+                    . 'an account created or linked by hand, one with a local password, or a SCIM-provisioned '
+                    . 'one; an account bound to several providers only when all of them set this (the '
+                    . 'largest value applies). Disabled, not deleted: if the IdP still lets the person in, '
+                    . 'their next login enables it again. Not acted on by a CARP backup.'),
+                'type' => 'text',
+                'validate' => fn($v) => \OPNsense\SSO\InactiveAccounts::validateDays($v),
+            ],
             'sso_default_groups' => [
                 'name' => gettext('Default groups'),
                 'help' => gettext('Comma separated OPNsense groups granted to mapped users.'),
@@ -274,8 +327,9 @@ class SsoJwt extends Local implements IAuthConnector
                     . 'groups os-sso previously granted but the IdP no longer asserts. Only groups '
                     . 'os-sso itself granted are touched (manual assignments are kept), and the last '
                     . 'member of a privileged group is never removed. Off = additive (memberships are '
-                    . 'only ever added).'),
+                    . 'only ever added): somebody who leaves a group at the IdP keeps it here.'),
                 'type' => 'checkbox',
+                'default' => '1',
             ],
             'sso_scim_enabled' => [
                 'name' => gettext('Enable SCIM provisioning'),

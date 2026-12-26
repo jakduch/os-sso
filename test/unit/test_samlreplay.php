@@ -66,3 +66,13 @@ $markerData = json_decode((string)file_get_contents($marker), true);
 truthy(($markerData['expires_at'] ?? 0) >= strtotime($expires), 'the marker lasts at least as long as the signed assertion');
 unlink($marker);
 $_POST = [];
+
+T::group('SAML: logout marker without an expiry is retained');
+$logout = '<samlp:LogoutRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" ID="_logout-permanent" Version="2.0"/>';
+$guardLogout = new ReflectionMethod($protocol, 'guardLogoutReplay');
+nothrow(fn() => $guardLogout->invoke($protocol, $logout), 'a validated logout ID is first consumed');
+$logoutMarker = StateDir::path('saml') . '/seen-' . hash('sha256', 'logout|_logout-permanent') . '.json';
+touch($logoutMarker, time() - 172800);
+(new ReflectionMethod($protocol, 'sweepStale'))->invoke($protocol);
+throws(fn() => $guardLogout->invoke($protocol, $logout), 'replay', 'an unbounded logout marker survives the login-state TTL');
+unlink($logoutMarker);

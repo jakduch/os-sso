@@ -29,6 +29,11 @@ Each source gets 600 requests a minute; over that, and after 20 refused tokens i
 minute, the answer is **429** with `Retry-After`, and a source in the second case is not
 even compared against the tokens until the minute is over.
 
+An account disabled on the firewall by an administrator stays disabled: SCIM re-enables
+only what it (or a refused login) disabled itself, and answers **409** otherwise. A `PUT`
+that leaves out `active` leaves the state alone, and a disabled local account is not
+adopted. Accounts SCIM had already disabled before this rule are still its to reactivate.
+
 ## Upgrading
 
 - SCIM membership changes now return **403** for every group carrying a firewall ACL.
@@ -53,7 +58,8 @@ membership; POST, PUT and DELETE for a provider allowed to create groups, below)
 - Filters take `eq` on `userName`, `externalId`, `id`, `displayName`, `emails` and
   `active`, combined with `and`, `or` and parentheses.
 - Resources carry `meta.created` / `meta.lastModified` (os-sso keeps its own timestamps -
-  config.xml has none), the groups the account is in, and a weak **ETag** that `If-Match`
+  config.xml has none), the groups the account is in (read-only, the
+  ones SCIM may not change included), and a weak **ETag** that `If-Match`
   is honoured against, so a conditional write that lost a race gets **412** instead of
   overwriting a change it never saw.
 
@@ -65,7 +71,10 @@ filter is refused rather than silently answered with the wrong set.
 This is a write API into a firewall's account database:
 
 - a **privileged** account (system, uid 0, `admins` member, or holder of an
-  escalation-equivalent ACL such as configuration restore) is never touched;
+  escalation-equivalent ACL such as configuration restore) is never touched. Asking to
+  deactivate one still answers **403**, but ends the sessions this provider's logins
+  opened on it and leaves a `deprovision_skipped` line in the audit log: disable the
+  account by hand;
 - an account with a **real local password** is never taken over;
 - **DELETE deactivates** rather than removes, because a user can own rules, certificates
   and API keys;
