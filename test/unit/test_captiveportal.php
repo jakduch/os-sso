@@ -163,6 +163,27 @@ throws(
 nothrow(fn() => CP::authorize('1', 'kc', cpIdentity('carol', [], 'sub-carol'), '10.0.0.1'), 'an enabled account still gets in');
 nothrow(fn() => CP::authorize('1', 'kc', cpIdentity('dave', [], 'sub-dave'), '10.0.0.1'), 'and so does an identity with no local account at all');
 
+// The grant is recorded under the local account the identity landed on, which is what
+// SCIM deactivation, deprovisioning and the sweeper look sessions up by.
+Tree::build([
+    ['name' => 'jdoe', 'uid' => '2103', 'scrambled_password' => '1', 'sso_owned' => '1',
+     'scim_ref' => 'kc|ext-jdoe', 'email' => 'jdoe@corp.example'],
+    ['name' => 'jroe', 'uid' => '2104', 'scrambled_password' => '1', 'sso_owned' => '1',
+     'scim_ref' => 'kc|ext-jroe', 'email' => 'jroe@corp.example', 'disabled' => '1'],
+], [['name' => 'wifi', 'gid' => '2000']]);
+$byMail = cpIdentity('jdoe@corp.example', [], 'sub-jdoe');
+$byMail->email = 'jdoe@corp.example';
+$byMail->emailVerified = true;
+eq('jdoe', CP::authorize('1', 'kc', $byMail, '10.0.0.1')['username'],
+    'a grant found through a verified email is recorded under the local account name');
+eq('dave', CP::authorize('1', 'kc', cpIdentity('dave', [], 'sub-dave'), '10.0.0.1')['username'],
+    'one with no local account keeps the IdP name');
+$disabledByMail = cpIdentity('jroe@corp.example', [], 'sub-jroe');
+$disabledByMail->email = 'jroe@corp.example';
+$disabledByMail->emailVerified = true;
+throws(fn() => CP::authorize('1', 'kc', $disabledByMail, '10.0.0.1'), 'disabled or expired',
+    'and a directory-deactivated account found that way is refused');
+
 if (stateDirUsable()) {
     // A deprovisioned account comes back on the portal only for the provider bound to
     // it: matched by username alone, it can be another directory's person.
@@ -220,3 +241,25 @@ if (!stateDirUsable()) {
         chown($sessions, (int)$owner);
     }
 }
+
+T::group('Captive portal: the time the IdP policy grants is the portal\'s to enforce');
+
+Tree::build([], [['name' => 'wifi', 'gid' => '2000']]);
+\OPNsense\Core\Backend::$calls = [];
+$granted = CP::authorize('1', 'kc', cpIdentity('guest1', [], 'sub-g1'), '10.0.0.9', 7200);
+eq(7200, $granted['timeout'], 'the grant carries the time');
+eq(
+    ['captiveportal set session_restrictions', ['1', 'cp-session-1', '7200', '']],
+    \OPNsense\Core\Backend::$calls[1] ?? null,
+    'and hands it to the portal, which drops the client at the end as it does a RADIUS Session-Timeout'
+);
+\OPNsense\Core\Backend::$calls = [];
+CP::authorize('1', 'kc', cpIdentity('guest2', [], 'sub-g2'), '10.0.0.10');
+eq(1, count(\OPNsense\Core\Backend::$calls), 'no time granted, no restriction set');
+
+$auth = new stdClass();
+// A one-minute window two hours from now: closed whenever the suite runs.
+$opens = (new DateTimeImmutable('now', new DateTimeZone('UTC')))->modify('+2 hours');
+$auth->ssoPortalPolicy = sprintf('nightshift:1h@%s-%s', $opens->format('H:i'), $opens->modify('+1 minute')->format('H:i'));
+$auth->ssoPortalTimeoutClaim = '';
+throws(fn() => CP::timeoutFor($auth, cpIdentity('n', ['nightshift'])), 'outside the portal access hours', 'outside its hours the policy refuses before anything is granted');

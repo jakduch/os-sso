@@ -70,7 +70,7 @@ esac
 # IP binding: if the client IP was captured, the browser completing the login must
 # match it. Mismatch -> deny the tunnel (write 0) and fail.
 if [ -z "$CLIENT_IP" ] || [ "$CLIENT_IP" != "$BROWSER_IP" ]; then
-    printf '0' > "$CONTROL"
+    [ "$MODE" = "inspect" ] || printf '0' > "$CONTROL"
     echo "client/browser ip mismatch"
     exit 1
 fi
@@ -86,8 +86,16 @@ fi
 # The login has to be completed at the provider the profile sent the client to: the
 # WEB_AUTH url's provider= is the client's to change. A session file written before
 # the hook recorded it has nothing to compare, and is gone within the web-auth timeout.
+# A refusal (the device flow's, when the user said no or never answered) needs none of
+# the checks below, which only stand between a login and a tunnel: write it and stop.
+if [ "$MODE" != "inspect" ] && [ "$VERDICT" = "0" ]; then
+    [ "$MODE" = "inspect" ] || printf '0' > "$CONTROL"
+    echo "denied"
+    exit 0
+fi
+
 if [ -n "$PROVIDER_SUM" ] && [ "$PROVIDER_SUM" != "$AUTH_PROVIDER" ]; then
-    printf '0' > "$CONTROL"
+    [ "$MODE" = "inspect" ] || printf '0' > "$CONTROL"
     logger -t os-sso -p auth.warning \
         "vpn: refused a login completed at another provider than the profile's ('$AUTH_USER')"
     echo "provider mismatch"
@@ -96,7 +104,7 @@ fi
 
 if [ "$ENFORCE_USERNAME" = "1" ] && \
     { [ -z "$CLAIMED_USER" ] || [ -z "$AUTH_USER" ] || [ "$CLAIMED_USER" != "$AUTH_USER" ]; }; then
-    printf '0' > "$CONTROL"
+    [ "$MODE" = "inspect" ] || printf '0' > "$CONTROL"
     logger -t os-sso -p auth.warning \
         "vpn: refused username binding, client='$CLAIMED_USER' authenticated='$AUTH_USER'"
     echo "username mismatch"

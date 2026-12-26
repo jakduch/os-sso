@@ -7,6 +7,7 @@
 
 namespace OPNsense\SSO\Api;
 
+use OPNsense\SSO\AuditLog;
 use OPNsense\Auth\AuthenticationFactory;
 use OPNsense\Base\ApiControllerBase;
 use OPNsense\Core\Config;
@@ -188,13 +189,15 @@ class ScimController extends ApiControllerBase
         try {
             $result = $handler();
         } catch (ScimError $e) {
-            syslog(LOG_NOTICE, 'os-sso scim: ' . $e->getMessage());
+            if ($e->status() !== 429) { // RateLimiter reported that one, once
+                \OPNsense\SSO\Syslog::write(LOG_NOTICE, 'os-sso scim: ' . $e->getMessage());
+            }
             $this->response->setStatusCode($e->status(), 'SCIM error');
             return $this->render($e->toResource());
         } catch (\Throwable $e) {
             // Detail to the log, a generic body to the caller -- the client is
             // authenticated, but it is still a machine on the other side of a token.
-            syslog(LOG_ERR, 'os-sso scim: ' . $e->getMessage());
+            \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso scim: ' . $e->getMessage());
             $this->response->setStatusCode(500, 'Internal Server Error');
             return $this->render((new ScimError(500, 'the request could not be processed'))->toResource());
         }
@@ -262,19 +265,29 @@ class ScimController extends ApiControllerBase
             // restriction is what bounds who can even attempt to use the token.
             $trusted = (array)($auth->ssoScimTrusted ?? []);
             if (empty($trusted)) {
-                syslog(LOG_WARNING, sprintf(
+                \OPNsense\SSO\Syslog::write(LOG_WARNING, sprintf(
                     'os-sso scim: provider %s has no source allowlist, refusing the request -- '
                     . 'set "SCIM source IPs/CIDRs" on the authentication server',
                     $name
                 ));
+                AuditLog::event(
+                    'scim_auth_refused',
+                    ['provider' => $name, 'reason' => 'no_source_allowlist'],
+                    LOG_WARNING
+                );
                 break;
             }
             if (!SourceGate::allows($peer, $trusted)) {
-                syslog(LOG_WARNING, sprintf(
+                \OPNsense\SSO\Syslog::write(LOG_WARNING, sprintf(
                     'os-sso scim: valid token for provider %s presented from untrusted source %s',
                     $name,
                     preg_replace('/[^0-9a-fA-F.:]/', '', $peer)
                 ));
+                AuditLog::event(
+                    'scim_auth_refused',
+                    ['provider' => $name, 'reason' => 'untrusted_source'],
+                    LOG_WARNING
+                );
                 break;
             }
             $this->limit('scim', $peer, 600);
@@ -282,6 +295,7 @@ class ScimController extends ApiControllerBase
             return $name;
         }
 
+        AuditLog::event('scim_auth_refused', ['reason' => 'invalid_token'], LOG_WARNING);
         $this->limit('scim-denied', $peer, 20);
         $this->response->setHeader('WWW-Authenticate', 'Bearer');
         throw new ScimError(401, 'invalid credentials');

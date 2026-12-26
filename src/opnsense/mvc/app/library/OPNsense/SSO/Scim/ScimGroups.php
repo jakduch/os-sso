@@ -7,6 +7,7 @@
 
 namespace OPNsense\SSO\Scim;
 
+use OPNsense\SSO\AuditLog;
 use OPNsense\Core\Config;
 use OPNsense\SSO\ConfigLock;
 use OPNsense\SSO\GroupMembers;
@@ -89,7 +90,8 @@ final class ScimGroups
             $group->addChild('gid', (string)$this->nextGid($cnf));
             $this->own($group, $display);
             $this->replaceMembers($group, $this->uidsFrom($body['members'] ?? []));
-            syslog(LOG_NOTICE, sprintf('os-sso scim: %s created group %s', $this->provider, $name));
+            \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf('os-sso scim: %s created group %s', $this->provider, $name));
+            AuditLog::event('scim_group_created', ['provider' => $this->provider, 'group' => $name]);
             $this->persist($name);
             return $this->toResource($group);
         });
@@ -128,7 +130,8 @@ final class ScimGroups
             $this->disown($group);
             $dom = dom_import_simplexml($group);
             $dom->parentNode->removeChild($dom);
-            syslog(LOG_NOTICE, sprintf('os-sso scim: %s deleted group %s', $this->provider, $name));
+            \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf('os-sso scim: %s deleted group %s', $this->provider, $name));
+            AuditLog::event('scim_group_deleted', ['provider' => $this->provider, 'group' => $name]);
             $this->persist($name);
         });
     }
@@ -326,7 +329,12 @@ final class ScimGroups
         }
         $members[] = $uid;
         $this->setMembers($group, $members);
-        syslog(LOG_NOTICE, sprintf('os-sso scim: added uid %s to group %s', $uid, (string)$group->name));
+        \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf('os-sso scim: added uid %s to group %s', $uid, (string)$group->name));
+        AuditLog::event('scim_member_added', [
+            'provider' => $this->provider,
+            'group' => (string)$group->name,
+            'uid' => $uid,
+        ]);
         return true;
     }
 
@@ -340,7 +348,12 @@ final class ScimGroups
             return false;
         }
         $this->setMembers($group, array_values(array_diff($members, [$uid])));
-        syslog(LOG_NOTICE, sprintf('os-sso scim: removed uid %s from group %s', $uid, (string)$group->name));
+        \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf('os-sso scim: removed uid %s from group %s', $uid, (string)$group->name));
+        AuditLog::event('scim_member_removed', [
+            'provider' => $this->provider,
+            'group' => (string)$group->name,
+            'uid' => $uid,
+        ]);
         return true;
     }
 
@@ -490,7 +503,8 @@ final class ScimGroups
     /**
      * Groups created over SCIM, under //OPNsense/SSO/scimgroups/group, keyed by the
      * group's uuid (never reused, unlike a gid, which core hands out again once freed):
-     * which provider created it, and the name it has in the directory.
+     * which provider created it, and the name it has in the directory. Both are child
+     * elements: core's HA sync drops the attributes of an element that has none.
      */
     private function record(\SimpleXMLElement $group, bool $create): ?\SimpleXMLElement
     {
@@ -520,14 +534,40 @@ final class ScimGroups
     private function owns(\SimpleXMLElement $group): bool
     {
         $record = $this->record($group, false);
-        return $record !== null && (string)$record['provider'] === $this->provider;
+        return $record !== null && self::field($record, 'provider') === $this->provider;
     }
 
     private function own(\SimpleXMLElement $group, string $display): void
     {
         $record = $this->record($group, true);
-        $record['provider'] = $this->provider;
-        $record['display'] = LocalAccountWriter::xmlText($display);
+        self::write($record, $this->provider, $display);
+    }
+
+    private static function write(\SimpleXMLElement $record, string $provider, string $display): void
+    {
+        unset($record['provider'], $record['display'], $record->provider, $record->display);
+        foreach (['provider' => $provider, 'display' => $display] as $name => $value) {
+            $record->addChild($name, htmlspecialchars(LocalAccountWriter::xmlText($value), ENT_XML1));
+        }
+    }
+
+    /** A record's field, or the attribute it was before migration 1.0.11. */
+    private static function field(\SimpleXMLElement $record, string $name): string
+    {
+        return isset($record->{$name}) ? (string)$record->{$name} : (string)$record[$name];
+    }
+
+    /** Move what records hold as attributes into child elements. @return int records moved */
+    public static function normalizeRecords(): int
+    {
+        $moved = 0;
+        foreach (Config::getInstance()->object()->OPNsense->SSO->scimgroups->group ?? [] as $record) {
+            if (isset($record['provider']) || isset($record['display'])) {
+                self::write($record, self::field($record, 'provider'), self::field($record, 'display'));
+                $moved++;
+            }
+        }
+        return $moved;
     }
 
     private function disown(\SimpleXMLElement $group): void
@@ -543,7 +583,7 @@ final class ScimGroups
     private function displayName(\SimpleXMLElement $group): string
     {
         $record = $this->record($group, false);
-        $display = $record !== null ? (string)$record['display'] : '';
+        $display = $record !== null ? self::field($record, 'display') : '';
         return $display !== '' ? $display : (string)$group->name;
     }
 

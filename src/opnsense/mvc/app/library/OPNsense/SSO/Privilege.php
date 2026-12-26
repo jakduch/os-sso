@@ -39,13 +39,23 @@ final class Privilege
      * split them over three entries), editing authentication servers (default groups
      * for the accounts they create, os-sso's group mapping), restoring or reverting the
      * configuration, firmware and packages, XMLRPC (the HA sync writes the whole
-     * configuration), and the pages core 26.7 flags.
+     * configuration), the pages core 26.7 flags, and a few it does not: Monit runs the
+     * programs its page names, the trust store hands out private keys, and the factory
+     * defaults come with a known root password.
      */
     public const ESCALATION_PRIVS = [
         'page-all',
         'user-shell-access',
         'page-system-usermanager',
         'page-system-usermanager-addprivs',
+        // os-sso's own: linking an IdP identity to an account hands the account over.
+        'page-system-sso-links',
+        // ... and so does writing an authentication server, whose group mapping can
+        // make anyone it signs in an administrator.
+        'page-system-sso-servers',
+        // ... and choosing which IdP lets a VPN client in, and the host the client's
+        // browser is sent to for it.
+        'page-system-sso-settings',
         'page-system-groupmanager',
         'page-system-authservers',
         'page-diagnostics-backup-restore',
@@ -53,6 +63,8 @@ final class Privilege
         'page-diagnostics-authentication',
         'page-system-firmware-manualupdate',
         'page-xmlrpclibrary',
+        // Chooses the peer the whole configuration is sent to, secrets included.
+        'page-system-hasync',
         'page-system-advanced-admin',
         'page-system-advanced-misc',
         'page-system-generalsetup',
@@ -61,6 +73,10 @@ final class Privilege
         'page-interfaces-ppps',
         'page-interfaces-ppps-edit',
         'page-diagnostics-wirelessstatus',
+        'page-services-monit',
+        'page-system-camanager',
+        'page-system-certmanager',
+        'page-diagnostics-factorydefaults',
     ];
 
     /** Where core and plugins keep their ACL files. */

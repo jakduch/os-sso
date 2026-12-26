@@ -40,7 +40,8 @@ final class CaptivePortalAuthorizer
         string $zoneId,
         string $providerName,
         NormalizedIdentity $identity,
-        string $clientIp
+        string $clientIp,
+        ?int $timeout = null
     ): array {
         $zoneId = preg_replace('/[^0-9]/', '', $zoneId);
         if ($zoneId === '') {
@@ -88,7 +89,10 @@ final class CaptivePortalAuthorizer
             throw new \RuntimeException('invalid characters in the SSO username');
         }
 
-        self::assertLocalAccountUsable($providerName, $identity, $username);
+        // The grant is recorded under the local account it landed on, when there is
+        // one: SCIM deactivation, deprovisioning and the sweeper all look sessions up by
+        // the local name, and the IdP's claim (an email, say) is not that name.
+        $account = self::assertLocalAccountUsable($providerName, $identity, $username);
 
         $ip = preg_replace('/[^0-9a-fA-F.:]/', '', $clientIp);
         if ($ip === '') {
@@ -110,8 +114,31 @@ final class CaptivePortalAuthorizer
             throw new \RuntimeException('captive portal authorization failed');
         }
 
-        syslog(LOG_NOTICE, sprintf("os-sso cp: authorized '%s' in zone %s from %s", $username, $zoneId, $ip));
-        return ['username' => $username, 'zone' => $zoneId, 'session' => (array)$session];
+        // The time the IdP's policy grants, enforced by the portal itself the way it does
+        // a RADIUS Session-Timeout: its background process drops the client at the end.
+        $sessionId = (string)($session['sessionId'] ?? '');
+        if ($timeout !== null && $sessionId !== '') {
+            (new Backend())->configdpRun(
+                'captiveportal set session_restrictions',
+                [$zoneId, $sessionId, (string)$timeout, '']
+            );
+        }
+
+        \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf("os-sso cp: authorized '%s' in zone %s from %s", $username, $zoneId, $ip));
+        AuditLog::event('login_success', [
+            'service' => 'portal',
+            'provider' => $providerName,
+            'user' => $account !== '' ? $account : $username,
+            'zone' => $zoneId,
+            'ip' => $ip,
+            'timeout' => $timeout,
+        ]);
+        return [
+            'username' => $account !== '' ? $account : $username,
+            'zone' => $zoneId,
+            'session' => (array)$session,
+            'timeout' => $timeout,
+        ];
     }
 
     /**
@@ -126,7 +153,11 @@ final class CaptivePortalAuthorizer
      * the same person onto the network.
      *
      * Matched the way the login path matches: the durable subject binding first, then
-     * the username. An account that does not exist is not an error.
+     * the username, then a verified email on an account os-sso manages (a directory
+     * provisions "jdoe" while the IdP's username claim is jdoe@corp). An account that
+     * does not exist is not an error.
+     *
+     * @return string the local account's name, '' when there is none
      *
      * An account os-sso itself deprovisioned is re-enabled here as well. The portal is
      * otherwise the one door where that could not happen -- it needs no local account and
@@ -139,18 +170,23 @@ final class CaptivePortalAuthorizer
         string $providerName,
         NormalizedIdentity $identity,
         string $username
-    ): void {
+    ): string {
         $accounts = new LocalAccountWriter();
         $find = function () use ($accounts, $providerName, $identity, $username) {
             $node = $identity->subject !== ''
                 ? $accounts->findBySubject($providerName . '|' . $identity->subject)
                 : null;
-            return $node ?? $accounts->findByName($username);
+            $node ??= $accounts->findByName($username);
+            if ($node === null && $identity->emailVerified && $identity->email !== '') {
+                $byEmail = $accounts->findByEmail($identity->email);
+                $node = $byEmail !== null && $accounts->isSsoManaged($byEmail) ? $byEmail : null;
+            }
+            return $node;
         };
 
         $node = $find();
         if ($node === null) {
-            return;
+            return '';
         }
         // Only for an account this provider is bound to. Matched by username alone, it
         // may be somebody else's: another directory's "alice", which the login path's
@@ -168,9 +204,26 @@ final class CaptivePortalAuthorizer
             });
             $node = $find();
         }
-        if ($node !== null) {
-            LocalAccount::assertUsable($node);
+        if ($node === null) {
+            return '';
         }
+        LocalAccount::assertUsable($node);
+        return (string)$node->name;
+    }
+
+    /**
+     * The time a provider's portal policy grants this identity right now, null for none.
+     *
+     * @throws \RuntimeException outside the access hours of the matching rule
+     */
+    public static function timeoutFor(object $auth, NormalizedIdentity $identity): ?int
+    {
+        return PortalPolicy::evaluate(
+            (string)($auth->ssoPortalPolicy ?? ''),
+            (string)($auth->ssoPortalTimeoutClaim ?? ''),
+            $identity,
+            PortalPolicy::now()
+        );
     }
 
     /**
@@ -199,6 +252,12 @@ final class CaptivePortalAuthorizer
         if (!is_string($session) || $session === '') {
             throw new \RuntimeException('captive portal grant has no revocable session ID');
         }
+        // The record retires with the access: no later than the time the policy granted.
+        $timeout = (int)($cpRes['timeout'] ?? 0);
+        $lifetime = (int)($idpSession['lifetime'] ?? 0);
+        if ($timeout > 0 && ($lifetime <= 0 || $timeout < $lifetime)) {
+            $idpSession['lifetime'] = $timeout;
+        }
         // Ours on the left: "+" keeps the left-hand key on a collision, and what this
         // record is FOR -- which zone, which portal session to end -- is not something a
         // caller's metadata should be able to overwrite.
@@ -225,7 +284,7 @@ final class CaptivePortalAuthorizer
         if ($session === '') {
             // "already AUTHORIZED": the address was on the network before this login, so
             // there is no session of ours to end and something else granted it.
-            syslog(LOG_WARNING, sprintf(
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, sprintf(
                 "os-sso cp: could not record the grant for '%s' and it had no session of its own to end",
                 (string)$cpRes['username']
             ));
@@ -253,7 +312,7 @@ final class CaptivePortalAuthorizer
         if (!is_array($response) || !is_string($response['terminateCause'] ?? null)) {
             throw new \RuntimeException('captive portal rollback was not acknowledged');
         }
-        syslog(LOG_WARNING, sprintf(
+        \OPNsense\SSO\Syslog::write(LOG_WARNING, sprintf(
             "os-sso cp: disconnected '%s' again -- the grant could not be recorded",
             (string)$cpRes['username']
         ));

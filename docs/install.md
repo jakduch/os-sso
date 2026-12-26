@@ -87,6 +87,17 @@ pkg add os-sso-*-FreeBSD-14.pkg         # pick the file matching your ABI
 /usr/local/opnsense/scripts/firmware/register.php install os-sso
 ```
 
+The package is installed as root and is not signed by OPNsense, so check it first. On any
+machine with the [GitHub CLI](https://cli.github.com), this proves it was built by this
+repository's release workflow, from its source:
+
+```sh
+gh attestation verify os-sso-devel-*-FreeBSD-14.pkg --repo MaximeWewer/os-sso
+```
+
+`SHA256SUMS`, next to it on the release page, only shows that the download is intact
+(`sha256 os-sso-devel-*.pkg` on the firewall). Releases older than this section have neither.
+
 Then reload the WebGUI (or reboot). The new server types appear under
 **System ▸ Access ▸ Servers**.
 

@@ -39,6 +39,11 @@ class SsoSaml extends Local implements IAuthConnector
     public $ssoWantAssertionsEncrypted = false;
     public $ssoWantNameIdEncrypted = false;
     public $ssoSessionLifetime = 0;
+    public $ssoPortalPolicy = null;
+    public $ssoElevatedGroups = null;
+    public $ssoElevationMinutes = 0;
+    public $ssoStepupAcr = [];
+    public $ssoPortalTimeoutClaim = null;
     public $ssoScimEnabled = false;
     public $ssoScimToken = null;
     public $ssoScimTrusted = [];
@@ -86,6 +91,9 @@ class SsoSaml extends Local implements IAuthConnector
             'sso_base_url' => 'ssoBaseUrl',
             'sso_login_redirect' => 'ssoLoginRedirect',
             'sso_group_map' => 'ssoGroupMap',
+            'sso_portal_policy' => 'ssoPortalPolicy',
+            'sso_elevated_groups' => 'ssoElevatedGroups',
+            'sso_portal_timeout_claim' => 'ssoPortalTimeoutClaim',
             'sso_scim_token' => 'ssoScimToken',
         ];
         foreach ($map as $k => $prop) {
@@ -120,6 +128,8 @@ class SsoSaml extends Local implements IAuthConnector
         $this->ssoWantNameIdEncrypted = !empty($config['sso_want_nameid_encrypted']);
         $this->ssoRequiredGroups = array_filter(array_map('trim', explode(',', $config['sso_required_groups'] ?? '')));
         $this->ssoDefaultGroups = array_filter(array_map('trim', explode(',', $config['sso_default_groups'] ?? '')));
+        $this->ssoElevationMinutes = max(0, (int)($config['sso_elevation_minutes'] ?? 0));
+        $this->ssoStepupAcr = array_filter(array_map('trim', explode(',', $config['sso_stepup_acr'] ?? '')));
     }
 
     public function getConfigurationOptions()
@@ -132,6 +142,7 @@ class SsoSaml extends Local implements IAuthConnector
             gettext('metadata at') . ' <code>' . $b . '/api/sso/saml/metadata?provider={name}</code> ' .
             gettext('({name} = this server\'s name; the live URLs are shown under Base URL).');
         return [
+            'sso_saml_preset' => \OPNsense\SSO\Presets::option('saml'),
             'sso_idp_metadata_url' => [
                 'name' => gettext('IdP metadata URL'),
                 'help' => gettext('Optional https URL of the IdP SAML metadata document. When set, the '
@@ -140,7 +151,7 @@ class SsoSaml extends Local implements IAuthConnector
                     . 'up on its own. Anything you fill in by hand wins over the document.'),
                 'type' => 'text',
                 'validate' => fn($v) => empty($v)
-                    || (filter_var($v, FILTER_VALIDATE_URL) && stripos($v, 'https://') === 0)
+                    || (filter_var($v, FILTER_VALIDATE_URL) && stripos($v, 'https://') === 0 && !\OPNsense\SSO\Presets::unfilled($v))
                     ? [] : [gettext('Metadata URL must be a valid https URL.')],
             ],
             'sso_idp_metadata_cert' => [
@@ -157,6 +168,8 @@ class SsoSaml extends Local implements IAuthConnector
                 'name' => gettext('IdP EntityID'),
                 'help' => $acs . ' ' . gettext('Required unless an IdP metadata URL is set above.'),
                 'type' => 'text',
+                'validate' => fn($v) => \OPNsense\SSO\Presets::unfilled($v)
+                    ? [gettext('Replace the placeholders in angle brackets left by the preset.')] : [],
             ],
             'sso_idp_sso_url' => [
                 'name' => gettext('IdP SSO URL'),
@@ -164,7 +177,7 @@ class SsoSaml extends Local implements IAuthConnector
                     . 'Required unless an IdP metadata URL is set.'),
                 'type' => 'text',
                 'validate' => fn($v) => empty($v)
-                    || (filter_var($v, FILTER_VALIDATE_URL) && stripos($v, 'https://') === 0)
+                    || (filter_var($v, FILTER_VALIDATE_URL) && stripos($v, 'https://') === 0 && !\OPNsense\SSO\Presets::unfilled($v))
                     ? [] : [gettext('SSO URL must be a valid https URL.')],
             ],
             'sso_idp_slo_url' => [
@@ -173,7 +186,7 @@ class SsoSaml extends Local implements IAuthConnector
                     . 'defaults to the SSO URL on Keycloak.'),
                 'type' => 'text',
                 'validate' => fn($v) => empty($v)
-                    || (filter_var($v, FILTER_VALIDATE_URL) && stripos($v, 'https://') === 0)
+                    || (filter_var($v, FILTER_VALIDATE_URL) && stripos($v, 'https://') === 0 && !\OPNsense\SSO\Presets::unfilled($v))
                     ? [] : [gettext('SLO URL must be a valid https URL.')],
             ],
             'sso_idp_x509' => [
@@ -327,6 +340,50 @@ class SsoSaml extends Local implements IAuthConnector
                 'validate' => fn($v) => ($v === '' || ctype_digit((string)$v))
                     ? [] : [gettext('Maximum session lifetime must be a number of seconds (0 = disabled).')],
             ],
+            'sso_elevated_groups' => [
+                'name' => gettext('Elevated groups (step-up)'),
+                'help' => gettext('WebGUI only. OPNsense groups, comma separated, that an ordinary login never '
+                    . 'grants: only a step-up login (a fresh authentication at the step-up context below, '
+                    . 'i.e. MFA) grants them, for the elevation time, after which the session sweeper takes '
+                    . 'them away again. Put the ACL-bearing groups here (admins, say) to require a recent MFA '
+                    . 'for what they unlock. The group still has to come from the group mapping or the default '
+                    . 'groups. Users step up from System > Access > SSO Elevation. Empty = off.'),
+                'type' => 'text',
+            ],
+            'sso_elevation_minutes' => [
+                'name' => gettext('Elevation time (minutes)'),
+                'help' => gettext('How long a step-up holds the elevated groups. Empty = 15. The sweeper runs '
+                    . 'every 10 minutes, so an elevation ends up to 10 minutes after this.'),
+                'type' => 'text',
+                'validate' => fn($v) => trim((string)$v) === '' || ctype_digit(trim((string)$v))
+                    ? [] : [gettext('Elevation time must be a whole number of minutes.')],
+            ],
+            'sso_stepup_acr' => [
+                'name' => gettext('Step-up authentication context'),
+                'help' => gettext('What a step-up asks the IdP for and then requires, comma separated: acr '
+                    . 'values for OpenID Connect, AuthnContextClassRef values for SAML (e.g. a Keycloak '
+                    . 'level of authentication mapped to "mfa"). Empty = the provider\'s required context, '
+                    . 'plus a fresh authentication; then MFA is the IdP\'s own policy to enforce.'),
+                'type' => 'text',
+            ],
+            'sso_portal_policy' => [
+                'name' => gettext('Portal time by group'),
+                'help' => gettext('Captive portal only. How long a client may stay, and when it may come in, '
+                    . 'by IdP group, comma separated, first match wins: "guests:2h, '
+                    . 'contractors:8h@08:00-19:00/mon-fri, *:1d". Durations take s, m, h or d (bare = minutes); '
+                    . 'the optional window is in the firewall time zone, may cross midnight, and takes days as '
+                    . 'mon-fri or sat,sun. Outside its window the login is refused; inside, the client is cut '
+                    . 'when the window closes. Empty = no limit of ours (the zone timeouts still apply).'),
+                'type' => 'text',
+                'validate' => fn($v) => \OPNsense\SSO\PortalPolicy::validate((string)$v),
+            ],
+            'sso_portal_timeout_claim' => [
+                'name' => gettext('Portal duration claim'),
+                'help' => gettext('Captive portal only. A claim or attribute carrying the session duration in '
+                    . 'seconds, as RADIUS Session-Timeout does (dotted paths read nested claims). When both '
+                    . 'this and a group rule apply, the shorter wins.'),
+                'type' => 'text',
+            ],
             'sso_services' => [
                 'name' => gettext('Applies to'),
                 'help' => gettext('Where this provider may be used, comma separated: "webgui", "portal" '
@@ -374,6 +431,18 @@ class SsoSaml extends Local implements IAuthConnector
                     . 'not deleted. Needs a required-groups list to be of any use.'),
                 'type' => 'checkbox',
             ],
+            'sso_inactive_days' => [
+                'name' => gettext('Disable accounts unused for (days)'),
+                'help' => gettext('0 or empty = off. The scheduled sweeper disables an account this provider '
+                    . 'created at a login once nobody has signed in to it through SSO for that many days - '
+                    . 'useful without SCIM, where nothing else tells the firewall that a person left. Never '
+                    . 'an account created or linked by hand, one with a local password, or a SCIM-provisioned '
+                    . 'one; an account bound to several providers only when all of them set this (the '
+                    . 'largest value applies). Disabled, not deleted: if the IdP still lets the person in, '
+                    . 'their next login enables it again. Not acted on by a CARP backup.'),
+                'type' => 'text',
+                'validate' => fn($v) => \OPNsense\SSO\InactiveAccounts::validateDays($v),
+            ],
             'sso_default_groups' => [
                 'name' => gettext('Default groups'),
                 'help' => gettext('Comma separated OPNsense groups granted to mapped users.'),
@@ -393,8 +462,9 @@ class SsoSaml extends Local implements IAuthConnector
                     . 'groups os-sso previously granted but the IdP no longer asserts. Only groups '
                     . 'os-sso itself granted are touched (manual assignments are kept), and the last '
                     . 'member of a privileged group is never removed. Off = additive (memberships are '
-                    . 'only ever added).'),
+                    . 'only ever added): somebody who leaves a group at the IdP keeps it here.'),
                 'type' => 'checkbox',
+                'default' => '1',
             ],
             'sso_scim_enabled' => [
                 'name' => gettext('Enable SCIM provisioning'),
@@ -431,6 +501,17 @@ class SsoSaml extends Local implements IAuthConnector
                     . 'only the groups it created, while they carry no privilege. A directory name core does '
                     . 'not accept as a group name ("VPN Users") is kept for SCIM and becomes VPN_Users here.'),
                 'type' => 'checkbox',
+            ],
+            'sso_email_domains' => [
+                'name' => gettext('E-mail domains'),
+                'help' => gettext('Optional, comma separated (corp.example, example.org). When any provider '
+                    . 'lists domains, the WebGUI and captive-portal sign-in pages show an e-mail box, and '
+                    . 'the domain of the address typed there - or a subdomain of it - picks this provider; '
+                    . 'an OpenID Connect IdP also receives the address as login_hint. Only routes the '
+                    . 'browser: who may sign in is still decided below. Works with a hidden login button. '
+                    . 'A domain listed by two providers goes to one of them only (SSO Diagnostics says so).'),
+                'type' => 'text',
+                'validate' => fn($v) => \OPNsense\SSO\HomeRealm::validateDomains($v),
             ],
             'sso_button_label' => [
                 'name' => gettext('Login button label'),

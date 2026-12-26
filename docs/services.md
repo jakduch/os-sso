@@ -20,6 +20,25 @@ A provider whose **Applies to** does not list `webgui` gets no button - and its 
 endpoint refuses a WebGUI login, which is the half that matters: the button is only the
 part an attacker does not need.
 
+### Sign in with an e-mail address
+
+When several IdPs serve different organisations - an MSP, a group of companies, staff and
+contractors - list the domains each one serves in its **E-mail domains**. The WebGUI login
+page, and the bundled captive-portal template, then show one e-mail box above the
+buttons: the domain of the address typed there picks the provider (a subdomain counts:
+`eu.corp.example` goes to the provider listing `corp.example`, unless another lists
+`eu.corp.example` itself), and an OpenID Connect IdP receives the address as `login_hint`
+so the person does not type it twice. SAML has no standard way to pass it on.
+
+The box only chooses where the browser goes. Who may sign in is still decided by that
+provider, on the identity its IdP asserts: typing someone else's address leads to their
+IdP's login page and nowhere further. It works with **Hide login button**, to replace a
+wall of buttons with the box, and follows **Applies to**: a portal-only provider's
+domains do not route WebGUI logins. JWT forward-auth is started by its proxy, so it takes
+no part. A domain listed by two providers for the same door goes to one of them only -
+the most specific listing, then the server configured first - and SSO Diagnostics says
+so. Anyone can learn which domains are configured by trying them, as with the buttons.
+
 A login link opened by someone **already signed in** (a dashboard tile, a bookmark, an IdP
 app launcher) does not start a second login: it lands where the login would have - the
 page the link asks for (`url=`), else the provider's **Default landing URL**, else the
@@ -61,13 +80,44 @@ intentional redirector. It carries nothing with it: the page is sent `no-referre
 callback URL - which holds the authorization code and state - never reaches the
 destination.
 
+### Time and access hours
+
+The IdP can decide how long a client stays and when it may come in, per provider:
+
+- **Portal time by group** - rules by IdP group, comma separated, first match wins:
+
+  ```
+  guests:2h, contractors:8h@08:00-19:00/mon-fri, night:10h@22:00-07:00, *:1d
+  ```
+
+  A rule is `<group or *>:<duration>[@HH:MM-HH:MM[/days]]`. Durations take `s`, `m`, `h`
+  or `d` (a bare number is minutes, like the zone's own timeouts). The window is in the
+  firewall's time zone and may cross midnight (it then belongs to the day it starts on);
+  days are `mon`..`sun`, as a range or a list (`mon-fri`, `sat,sun`).
+- **Portal duration claim** - a claim or attribute holding a number of seconds, the way a
+  RADIUS server sends Session-Timeout.
+
+Outside the matching rule's window the login is refused (`login_failure` in the audit log,
+"outside the portal access hours"). Otherwise the client gets the shortest of the rule's
+duration, the claim and what is left of the window, and the portal enforces it itself:
+the time goes in as the session's timeout, as a RADIUS Session-Timeout does, and the
+portal's background process drops the client when it runs out. With no rule matching and
+no claim, only the zone's own hard and idle timeouts apply.
+
 ## OpenVPN (deferred web-auth)
 
 OpenVPN 2.6+ “pending auth” lets the client authenticate in a browser:
 
 1. The client connects and is shown a `WEB_AUTH` URL.
-2. It opens the URL, logs in at the IdP (passkey/MFA there).
+2. It opens the URL, which first asks whether the user started this connection and shows
+   the client's address; one click on **Yes, sign in and connect** goes on to the IdP
+   (passkey/MFA there).
 3. The tunnel comes up once the login succeeds.
+
+The confirmation is what stops the link alone from approving a tunnel. Someone holding a
+valid client certificate could otherwise connect under another user's name and send them
+the link: from the same public address, and with an IdP session already open, the
+victim's click let the stranger's tunnel up without a prompt.
 
 Configure it under **System ▸ Access ▸ SSO VPN web-auth**. A **profile** defines one SSO
 policy and can protect one or more OpenVPN servers: select the enabled server instances,
@@ -92,6 +142,61 @@ reconciler and runtime guard refuse this combination, including a lifetime of `0
 and leaves it stopped until the token setting is cleared. TLS renegotiation therefore
 uses browser authentication again.
 
+### Clients without a browser (device flow)
+
+A headless client - a server, a router, an SSH session - has nothing to open a
+`WEB_AUTH` URL with. Tick **Device flow for clients without a browser** on the profile
+(OpenID Connect providers only), allow the *OAuth 2.0 Device Authorization Grant* on the
+IdP client (Keycloak: client ▸ *Capability config* ▸ *OAuth 2.0 Device Authorization
+Grant*; the firewall asks as the same confidential client), and start the client with:
+
+```
+setenv IV_SSO crtext
+```
+
+The client then logs, through OpenVPN's challenge text (`CR_TEXT`), a page and a code:
+
+```
+Sign in at https://idp.example.org/device?user_code=WDJB-MJHT on any device and confirm the code WDJB-MJHT.
+```
+
+The user opens it on a phone or a laptop, signs in (MFA and all) and approves; the
+firewall, which polls the IdP in the background, brings the tunnel up - nothing to type
+back on the client. A refusal at the IdP refuses the tunnel at once; no answer before the
+web-auth timeout refuses it then. The OpenVPN 2.6+ CLI shows the text at `--verb 4`, or as
+`>INFOMSG:CR_TEXT` on its management interface for a wrapper to display.
+
+The same checks as a browser login apply - the provider's service scope and required
+groups, the account mapping, **Require the username to match**, the session record that
+revocation and the sweeper act on - except one: the browser-address check, since there is
+no browser on the client's address. What stands in for it is the device code: single use,
+valid for the web-auth timeout at most, and shown only to the client that connected. A
+client that advertises `webauth` keeps the browser path even when the profile offers the
+device flow; one that advertises neither is refused. Refusals are in the audit log as
+`login_failure` with `protocol=oidc-device`.
+
+**A code can be passed on.** Whoever starts a connection gets a genuine link to your IdP,
+and can send it to somebody else: if that person approves, the sender's tunnel comes up
+under their name. Nothing on the firewall can tell the two apart - this is how the device
+grant works, whatever the product. So keep it for the profiles that need it, and:
+
+- require a client certificate on the instance, so that only your own devices can ask for
+  a code;
+- keep **Required groups** as narrow as the use: service operators, not everybody;
+- tell the users concerned to approve only a code their own client is showing at that
+  moment, never one received by mail or chat.
+
+### Configuration-save runtime repair
+
+After each configuration event, os-sso first restores its saved OpenVPN directives,
+then inspects the generated config of each running, valid managed instance. A running
+instance missing its expected verifier is restarted individually and checked again.
+If the repair fails, the unsafe instance is stopped and the failure is logged. Stopped
+and unrelated instances are not started; invalid selections do not prevent valid ones
+from being checked. Healthy instances are left alone, including an ordinary form save
+that temporarily removed the saved directives. The supervised fail-closed guard also checks the generated configuration every second.
+These asynchronous checks are not a synchronous pre-start barrier.
+
 ### Existing manually wired profiles
 
 Manually wired instances must also omit `auth-gen-token`; they are outside the managed
@@ -103,8 +208,22 @@ auth-user-pass-verify "/usr/local/opnsense/scripts/OPNsense/SSO/auth-user-pass-v
 ```
 
 Select an instance and apply the profile to move it under plugin management. The plugin
-then owns that directive and `auth-user-pass-optional`; disabling, deleting or moving the
-profile removes both from the old instance without touching its other options.
+then owns that directive and `auth-user-pass-optional`.
+
+### Taking an instance off SSO
+
+Disabling, deleting or moving a profile does not open its old instance: with
+**Authentication** empty, only the client certificate would be left. A reserved rejecting
+profile replaces the old hook, every new login on that instance is refused (even if
+the old profile is still enabled on a different instance), and **Apply** says so.
+Then either:
+
+- select the instance in another enabled profile, which takes it over;
+- set **Authentication** on it under **VPN ▸ OpenVPN ▸ Instances**: os-sso removes its
+  directives when that is saved;
+- keep it held until you explicitly configure native authentication. An ordinary form
+  save with **Authentication** empty does not release the guard or enable certificate-only
+  access; this prevents an accidental weakening when core strips the saved verifier.
 
 ### Managed hooks and runtime guard
 
@@ -147,6 +266,12 @@ unwritable registry refuses the new tunnel instead of creating untracked access.
 > that exact client username in management status; it does not assume that the certificate
 > common name equals the username. Both names
 > are logged on the firewall when that compatibility mode is used.
+
+A revocation (back-channel logout, SCIM deactivation, the diagnostics page) selects
+the exact client username from the management `status 3` response and disconnects
+matching numeric client IDs with `AUTH_FAILED`. It never uses the certificate common
+name as an alternative identity. An incomplete response keeps the revocation pending;
+a complete scan with no matching tunnel logs that fact.
 
 The browser login has to be completed at the profile's own provider, from the VPN
 client's IP address: the login link is in the client's hands, and a login at any other
@@ -210,12 +335,74 @@ session. Nothing signs that request, so it relies on the IdP session id: the IdP
 `sid` (Keycloak: *Front-channel logout session required*), and an `iss` it sends must be
 the discovered issuer exactly. The page can be framed by the IdP's origin only.
 
-## API access (not SSO)
+## API access
 
-The OPNsense **API** keeps using its own key/secret credentials - os-sso does not turn an
-IdP token into API access, and cannot: API authentication is handled by core before any
-plugin sees the request, so bearer-token support would have to land in core, not here.
-What does work is the useful half: an account provisioned by SSO is a normal local
-account, so you can issue it an API key under *System ▸ Access ▸ Users* and the ACL
-applies the groups os-sso mapped. Its local *password* stays unusable - API keys are
-separate credentials, not the password.
+The OPNsense **API** only takes its own key and secret - core authenticates the request
+before any plugin sees it, so it never accepts a bearer token. Two ways to give it to
+something that signs in elsewhere:
+
+- **A key on an SSO account.** An account provisioned by SSO is a normal local account:
+  issue it an API key under *System ▸ Access ▸ Users*, and the ACL applies the groups
+  os-sso mapped. Its local *password* stays unusable - API keys are separate credentials.
+- **Token exchange (workload identity).** Rather than a long-lived key pasted into a
+  pipeline, a job trades the token its platform gives it for a key of its own that lives
+  a few minutes. Set it up on a **JWT forward-auth** server (issuer, audience, JWKS or key
+  of the platform; the trusted proxies can stay empty if it serves only this), tick
+  **API token exchange**, and write the **API rules**:
+
+  ```
+  repository=acme/infra & ref=refs/heads/main => ci-deploy; sub=system:serviceaccount:ops:backup => backup-api
+  ```
+
+  Rules are separated by `;`, conditions by `&` (all must hold), the first match wins, and
+  values are shell patterns (`*`, `?`) matched case-sensitively against the claim at that
+  (dotted) path. The job then calls:
+
+  ```sh
+  curl -s -d provider=github --data-urlencode "subject_token=$TOKEN" \
+      https://fw.example.org/api/sso/token/exchange
+  # {"api_key":"…","api_secret":"…","username":"ci-deploy","expires_in":900,"token_type":"opnsense-api-key"}
+  curl -s -u "$KEY:$SECRET" https://fw.example.org/api/core/firmware/status
+  ```
+
+  **Required groups** apply here as they do to a login: on a server that sets them, a token
+  whose groups claim holds none is refused before the rules are read. Workload tokens
+  usually carry no groups, so give them a server of their own.
+
+  The key belongs to the account the rule names - its privileges are what the key can
+  do, so give each workload an account of its own, with only the privileges it needs.
+  The account must exist and be enabled; root is never handed out. The key is deleted by
+  the session sweeper when **API key lifetime** is up (15 minutes by default, a day at
+  most; up to 10 minutes late). When it ends is kept in `config.xml` with the account, so
+  renaming the account, restoring a backup or an HA failover does not leave the key
+  valid. Every key issued and deleted is in the audit log
+  (`api_key_issued`, `api_key_expired`); a refused exchange answers the same
+  `invalid_grant` whatever the reason, and logs the reason as a `login_failure` with
+  `protocol=api-exchange`.
+
+  **Through an access proxy (people).** Behind a forward-auth proxy - a Teleport app,
+  oauth2-proxy - the person never holds the token: the proxy signs every request it
+  forwards. Turn on the exchange on that forward-auth server, and a request that comes
+  from one of its trusted proxies with no `subject_token` trades the token in the
+  proxy's header instead, read exactly as the WebGUI login reads it. With Teleport:
+
+  ```
+  roles=opnsense-admins & username=alice => alice
+  ```
+
+  ```sh
+  tsh login --proxy=teleport.example.org --user=alice
+  tsh proxy app opnsense --port 18443
+  curl -s -X POST -d provider=teleport http://127.0.0.1:18443/api/sso/token/exchange
+  curl -s -u "$KEY:$SECRET" -X POST http://127.0.0.1:18443/api/core/firmware/check
+  ```
+
+  Rules match a list claim (Teleport's `roles`, `groups`) when one of its values matches.
+  A request the browser marks as cross-site (`Sec-Fetch-Site`) is refused, so another
+  site cannot make a signed-in browser mint a key.
+
+  For GitHub Actions: issuer `https://token.actions.githubusercontent.com`, JWKS
+  `https://token.actions.githubusercontent.com/.well-known/jwks`, an audience of your
+  choice (`core.getIDToken('<audience>')`, or the `audience` input of the job), and rules
+  on `repository`, `ref`, `environment` or `job_workflow_ref`. Turn **Single use** on if
+  each job mints a fresh token.

@@ -50,6 +50,10 @@ mkdir -p "$DST/models/OPNsense" "$DST/views/OPNsense"
 cp -R "$SRC/models/OPNsense/SSO"                           "$DST/models/OPNsense/"
 # Diagnostics + settings pages (volt views).
 cp -R "$SRC/views/OPNsense/SSO"                            "$DST/views/OPNsense/"
+# Dashboard widget + its metadata.
+WWW_SRC=/home/vagrant/os-sso/src/opnsense/www/js/widgets
+cp "$WWW_SRC/SsoSessions.js"   /usr/local/opnsense/www/js/widgets/
+cp "$WWW_SRC/Metadata/SSO.xml" /usr/local/opnsense/www/js/widgets/Metadata/
 # Re-pointed Logout menu item + two new menu entries -> drop the cached menu and
 # the ACL cache so both rebuild.
 rm -f /var/lib/php/tmp/opnsense_menu_cache.xml /tmp/opnsense_menu_cache.xml 2>/dev/null || true
@@ -83,7 +87,7 @@ if [ ! -f /usr/local/etc/sso/vpn.conf ]; then
 PROFILE_default_PROTOCOL='oidc'
 PROFILE_default_PROVIDER='keycloak'
 PROFILE_default_PROVIDER_ENC='keycloak'
-PROFILE_default_HOST='localhost:8443'
+PROFILE_default_HOST='192.168.60.10'
 PROFILE_default_TIMEOUT='180'
 PROFILE_default_ENFORCE_USERNAME='1'
 DEFAULT_PROFILE='default'
@@ -95,15 +99,19 @@ cp "$SVC_SRC/scripts/OPNsense/SSO/vpn_verdict.sh" /usr/local/opnsense/scripts/OP
 cp "$SVC_SRC/scripts/OPNsense/SSO/auth-user-pass-verify.sh" /usr/local/opnsense/scripts/OPNsense/SSO/
 cp "$SVC_SRC/scripts/OPNsense/SSO/build_cp_template.sh" /usr/local/opnsense/scripts/OPNsense/SSO/
 cp "$SVC_SRC/scripts/OPNsense/SSO/expire_sessions.php" /usr/local/opnsense/scripts/OPNsense/SSO/
+cp "$SVC_SRC/scripts/OPNsense/SSO/device_flow.php" /usr/local/opnsense/scripts/OPNsense/SSO/
 cp "$SVC_SRC/scripts/OPNsense/SSO/vpn_kill.py" /usr/local/opnsense/scripts/OPNsense/SSO/
 cp "$SVC_SRC/scripts/OPNsense/SSO/sync_openvpn.php" /usr/local/opnsense/scripts/OPNsense/SSO/
+cp "$SVC_SRC/scripts/OPNsense/SSO/ha_sync.php" /usr/local/opnsense/scripts/OPNsense/SSO/
 cp -R "$SVC_SRC/scripts/OPNsense/SSO/cp-portal" /usr/local/opnsense/scripts/OPNsense/SSO/
 chmod 0755 /usr/local/opnsense/scripts/OPNsense/SSO/vpn_verdict.sh \
            /usr/local/opnsense/scripts/OPNsense/SSO/auth-user-pass-verify.sh \
            /usr/local/opnsense/scripts/OPNsense/SSO/build_cp_template.sh \
            /usr/local/opnsense/scripts/OPNsense/SSO/expire_sessions.php \
+           /usr/local/opnsense/scripts/OPNsense/SSO/device_flow.php \
            /usr/local/opnsense/scripts/OPNsense/SSO/vpn_kill.py \
-           /usr/local/opnsense/scripts/OPNsense/SSO/sync_openvpn.php
+           /usr/local/opnsense/scripts/OPNsense/SSO/sync_openvpn.php \
+           /usr/local/opnsense/scripts/OPNsense/SSO/ha_sync.php
 cp "$SVC_SRC/service/conf/actions.d/actions_sso.conf" /usr/local/opnsense/service/conf/actions.d/
 
 # Managed OpenVPN instances: the plugin hooks (crl + bootup restore the web-auth

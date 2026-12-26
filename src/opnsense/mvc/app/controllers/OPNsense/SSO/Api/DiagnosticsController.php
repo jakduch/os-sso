@@ -11,6 +11,13 @@ use OPNsense\Auth\AuthenticationFactory;
 use OPNsense\Base\ApiControllerBase;
 use OPNsense\Core\Config;
 use OPNsense\SSO\SamlMetadata;
+use OPNsense\SSO\ApiTokenExchange;
+use OPNsense\SSO\AuditLog;
+use OPNsense\SSO\AuditSummary;
+use OPNsense\SSO\CredentialExpiry;
+use OPNsense\SSO\Elevation;
+use OPNsense\SSO\HomeRealm;
+use OPNsense\SSO\IdpHealth;
 use OPNsense\SSO\SessionRegistry;
 use OPNsense\SSO\LocalAccountWriter;
 use OPNsense\SSO\SiteUrl;
@@ -18,7 +25,7 @@ use OPNsense\SSO\StateDir;
 use OPNsense\SSO\Protocol\OidcProtocol;
 
 /**
- * Read-only diagnostics behind the WebGUI ACL (no doAuth override here: this one is
+ * Diagnostics behind the WebGUI ACL (no doAuth override here: this one is
  * for administrators, unlike the pre-auth login endpoints).
  *
  * Debugging an SSO setup otherwise means reading syslog and guessing. This answers the
@@ -26,6 +33,9 @@ use OPNsense\SSO\Protocol\OidcProtocol;
  * think, which URLs do I have to register there, who is logged in right now -- and it
  * lets an operator drop the discovery/JWKS/metadata caches after changing something at
  * the IdP instead of waiting out a TTL.
+ *
+ * It changes no configuration, but it is not read-only: it ends sessions and drops
+ * caches, so both name who did it.
  */
 class DiagnosticsController extends ApiControllerBase
 {
@@ -35,12 +45,17 @@ class DiagnosticsController extends ApiControllerBase
     public function providersAction()
     {
         $out = [];
+        $unbounded = [];
+        $health = IdpHealth::status();
         foreach ($this->ssoServers() as $server) {
             $name = (string)$server->name;
             $type = (string)$server->type;
             $auth = (new AuthenticationFactory())->get($name);
             if ($auth === null) {
                 continue;
+            }
+            if ($type === 'jwt' && ApiTokenExchange::unbounded($auth)) {
+                $unbounded[] = $name;
             }
             $base = SiteUrl::forProvider($auth);
             $row = [
@@ -54,8 +69,13 @@ class DiagnosticsController extends ApiControllerBase
                 'required_groups' => implode(', ', (array)$auth->ssoRequiredGroups),
                 'default_groups' => implode(', ', (array)$auth->ssoDefaultGroups),
                 'session_lifetime' => (int)($auth->ssoSessionLifetime ?? 0),
+                'inactive_days' => (int)trim((string)($server->sso_inactive_days ?? '')),
+                'email_domains' => implode(', ', HomeRealm::parseDomains((string)($server->sso_email_domains ?? ''))),
                 'scim' => !empty($auth->ssoScimEnabled),
                 'urls' => $this->urlsFor($type, $base, $name, !empty($auth->ssoScimEnabled)),
+                // Dated certificates and secrets, soonest first.
+                'credentials' => $this->credentialRows(CredentialExpiry::forServer($server, time())),
+                'health' => $health[$name] ?? null,
             ];
             $out[] = $row;
         }
@@ -65,7 +85,19 @@ class DiagnosticsController extends ApiControllerBase
         foreach ((new LocalAccountWriter())->sharedUids() as $uid => $names) {
             $shared[] = ['uid' => (string)$uid, 'accounts' => $names];
         }
-        return ['providers' => $out, 'shared_uids' => $shared];
+        // A domain several providers list on the same door: the e-mail box sends it to
+        // one of them only.
+        $overlaps = [];
+        foreach (HomeRealm::overlaps() as $domain => $names) {
+            $overlaps[] = ['domain' => $domain, 'providers' => $names];
+        }
+        return [
+            'providers' => $out,
+            'shared_uids' => $shared,
+            'domain_overlaps' => $overlaps,
+            'standing_elevated' => Elevation::standing(),
+            'unbounded_exchanges' => $unbounded,
+        ];
     }
 
     /**
@@ -93,6 +125,45 @@ class DiagnosticsController extends ApiControllerBase
         } catch (\Throwable $e) {
             return ['status' => 'failed', 'message' => $e->getMessage()];
         }
+    }
+
+    /** What the dashboard widget shows as needing a look. */
+    private const ATTENTION_EVENTS = [
+        'login_failure', 'rate_limited', 'scim_auth_refused', 'revocation_missed', 'revalidation_failed',
+        'idp_unreachable',
+    ];
+
+    /**
+     * GET /api/sso/diagnostics/summary -- the dashboard widget: open sessions per door,
+     * and the failures of the last 24 hours read back from the audit log.
+     */
+    public function summaryAction()
+    {
+        $sessions = ['webgui' => 0, 'vpn' => 0, 'portal' => 0];
+        foreach (SessionRegistry::listActive() as $entry) {
+            $kind = (string)($entry['kind'] ?? 'webgui');
+            $sessions[$kind] = ($sessions[$kind] ?? 0) + 1;
+        }
+        $events = AuditSummary::recent(self::ATTENTION_EVENTS, time() - 86400);
+        $counts = array_fill_keys(self::ATTENTION_EVENTS, 0);
+        foreach ($events as $event) {
+            $counts[$event['event']]++;
+        }
+        // Read live rather than from the log: a renewed certificate leaves the widget at
+        // once, not when yesterday's line ages out.
+        $credentials = array_values(array_filter(
+            CredentialExpiry::scan(),
+            fn($row) => in_array($row['state'], [CredentialExpiry::EXPIRING, CredentialExpiry::EXPIRED], true)
+        ));
+        return [
+            'sessions' => $sessions,
+            'counts' => $counts,
+            'recent' => array_slice($events, 0, 10),
+            'credentials' => $this->credentialRows($credentials),
+            // As the last scheduled probe left it: the widget refreshes every 30 s and
+            // must not be what reaches out to the IdPs.
+            'idps_down' => $this->downRows(),
+        ];
     }
 
     /** GET /api/sso/diagnostics/sessions -- WebGUI sessions os-sso opened. */
@@ -140,12 +211,14 @@ class DiagnosticsController extends ApiControllerBase
             $this->response->setStatusCode(405, 'Method Not Allowed');
             return ['status' => 'failed', 'message' => gettext('POST required')];
         }
+        $this->throwReadOnly();
         $ended = (int)$end();
+        AuditLog::event('sessions_ended', ['sessions' => $ended, 'by' => $this->by()], LOG_WARNING);
         if ($ended > 0) {
-            syslog(LOG_NOTICE, sprintf(
+            \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf(
                 'os-sso: %d SSO session(s) ended from the diagnostics page by %s',
                 $ended,
-                (string)($this->session->get('Username') ?? 'an administrator')
+                $this->by() ?: 'an administrator'
             ));
         }
         return ['status' => 'ok', 'ended' => $ended];
@@ -161,6 +234,7 @@ class DiagnosticsController extends ApiControllerBase
             $this->response->setStatusCode(405, 'Method Not Allowed');
             return ['status' => 'failed', 'message' => gettext('POST required')];
         }
+        $this->throwReadOnly();
         $removed = 0;
         foreach (['oidc', 'jwt', 'saml-md', 'icons'] as $bucket) {
             try {
@@ -171,7 +245,13 @@ class DiagnosticsController extends ApiControllerBase
                 // directory unavailable: nothing cached there to drop
             }
         }
+        AuditLog::event('caches_flushed', ['files' => $removed, 'by' => $this->by()]);
         return ['status' => 'ok', 'removed' => $removed];
+    }
+
+    private function by(): string
+    {
+        return (string)($this->getUserName() ?? '');
     }
 
     /* ------------------------------------------------------------------ */
@@ -319,6 +399,33 @@ class DiagnosticsController extends ApiControllerBase
             $urls[gettext('SCIM base URL')] = $base . '/api/sso/scim';
         }
         return $urls;
+    }
+
+    /** The providers the last scheduled probe found down, longest first. */
+    private function downRows(): array
+    {
+        $rows = [];
+        foreach (IdpHealth::status() as $name => $row) {
+            if (($row['state'] ?? '') === IdpHealth::DOWN) {
+                $rows[] = ['provider' => (string)$name, 'since' => (int)$row['since'], 'error' => (string)($row['error'] ?? '')];
+            }
+        }
+        usort($rows, fn($a, $b) => $a['since'] <=> $b['since']);
+        return $rows;
+    }
+
+    /** The fields of a CredentialExpiry row the pages show, soonest first. */
+    private function credentialRows(array $rows): array
+    {
+        usort($rows, fn($a, $b) => $a['expires_at'] <=> $b['expires_at']);
+        return array_map(fn($row) => [
+            'provider' => $row['provider'],
+            'credential' => $row['credential'],
+            'subject' => $row['subject'],
+            'expires_at' => $row['expires_at'],
+            'days_left' => $row['days_left'],
+            'state' => $row['state'],
+        ], $rows);
     }
 
     /** @return \SimpleXMLElement[] */

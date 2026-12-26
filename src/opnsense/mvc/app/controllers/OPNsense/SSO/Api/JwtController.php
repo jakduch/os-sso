@@ -9,12 +9,15 @@ namespace OPNsense\SSO\Api;
 
 use OPNsense\Auth\AuthenticationFactory;
 use OPNsense\Base\ApiControllerBase;
+use OPNsense\SSO\AuditLog;
+use OPNsense\SSO\NormalizedIdentity;
 use OPNsense\SSO\AccessPolicy;
 use OPNsense\SSO\IdentityMapper;
 use OPNsense\SSO\GroupMapper;
 use OPNsense\SSO\NavigationGuard;
 use OPNsense\SSO\SessionEstablisher;
 use OPNsense\SSO\SignedInLogin;
+use OPNsense\SSO\RateLimited;
 use OPNsense\SSO\RateLimiter;
 use OPNsense\SSO\ReturnUrl;
 use OPNsense\SSO\ServiceScope;
@@ -35,10 +38,19 @@ use OPNsense\SSO\Protocol\JwtProtocol;
  * Not rate-limited per source, unlike the OIDC/SAML endpoints: every user of this
  * provider arrives from the same proxy address, so a per-IP throttle would only
  * throttle the whole organisation at once. The trusted-proxy allowlist is what bounds
- * who can reach it at all.
+ * who can reach it at all; only what is refused before it is counted (see fail()).
  */
 class JwtController extends ApiControllerBase
 {
+    /**
+     * The identity the IdP vouched for, once verified: a login refused after that point
+     * logs who it was, so an operator can link the account by hand (SSO Account Links).
+     */
+    private ?NormalizedIdentity $verified = null;
+
+    /** Whether the request passed the source gate. */
+    private bool $fromProxy = false;
+
     public function doAuth()
     {
         return true;
@@ -87,24 +99,16 @@ class JwtController extends ApiControllerBase
                 throw new \RuntimeException('JWT forward-auth from untrusted source ' . $peer);
             }
 
+            $this->fromProxy = true;
+
             $token = $this->readToken((string)($auth->ssoJwtHeader ?: 'X-Auth-Request-Jwt'));
             if ($token === '') {
                 throw new \RuntimeException('no JWT in the configured header');
             }
 
-            $protocol = new JwtProtocol([
-                'issuer' => $auth->ssoJwtIssuer,
-                'audience' => $auth->ssoJwtAudience,
-                'jwks_url' => $auth->ssoJwtJwksUrl,
-                'public_key' => $auth->ssoJwtPublicKey,
-                'algorithms' => (array)$auth->ssoJwtAlgorithms,
-                'leeway' => $auth->ssoJwtClockSkew,
-                'max_age' => $auth->ssoJwtMaxAge,
-                'single_use' => $auth->ssoJwtSingleUse,
-                'username_claim' => $auth->ssoUsernameClaim,
-                'groups_claim' => $auth->ssoGroupsClaim,
-            ]);
+            $protocol = JwtProtocol::forServer($auth);
             $identity = $protocol->verify($token);
+            $this->verified = $identity;
             $identity->authServer = (string)$this->request->get('provider');
 
             // Provider-level door policy, before any local account is touched or created.
@@ -182,11 +186,12 @@ class JwtController extends ApiControllerBase
     /** Read the JWT from $_SERVER, stripping an optional "Bearer " prefix. */
     private function readToken(string $headerName): string
     {
+        // Only the configured header. Falling back to Authorization let a client's own
+        // bearer token through whenever the proxy left its header out (a route without
+        // the auth middleware, say): the proxy, not the client, is meant to say who
+        // this is, and Authorization is the one header proxies pass through untouched.
         $key = 'HTTP_' . strtoupper(str_replace('-', '_', $headerName));
         $val = (string)($_SERVER[$key] ?? '');
-        if ($val === '' && strcasecmp($headerName, 'Authorization') !== 0) {
-            $val = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? '');
-        }
         if (stripos($val, 'Bearer ') === 0) {
             $val = substr($val, 7);
         }
@@ -208,7 +213,26 @@ class JwtController extends ApiControllerBase
 
     private function fail(\Throwable $e): string
     {
-        syslog(LOG_ERR, 'os-sso jwt: ' . $e->getMessage());
+        // What fails before the source gate comes from anyone: count it, and stop writing
+        // about a source that keeps at it. Never what the trusted proxy sends.
+        if (!$this->fromProxy) {
+            try {
+                RateLimiter::hit('jwt-denied', $this->clientIp(), 30);
+            } catch (RateLimited $over) {
+                $this->response->setStatusCode(429, 'Too Many Requests');
+                $this->response->setHeader('Retry-After', '60');
+                return gettext('SSO login failed. See the firewall system log for details.');
+            }
+        }
+        \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso jwt: ' . $e->getMessage());
+        AuditLog::event('login_failure', [
+            'protocol' => 'jwt',
+            'provider' => (string)($this->request->get('provider') ?? ''),
+            'ip' => $this->clientIp(),
+            'user' => $this->verified?->username,
+            'subject' => $this->verified?->subject,
+            'reason' => $e->getMessage(),
+        ], LOG_WARNING);
         $this->response->setStatusCode(400, 'Bad Request');
         return gettext('SSO login failed. See the firewall system log for details.');
     }

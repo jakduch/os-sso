@@ -39,6 +39,8 @@ final class OidcProtocol implements ProtocolInterface
     private const LEEWAY = 60;            // max clock skew
     private const DISCO_TTL = 3600;       // discovery document cache TTL
     private const JWKS_TTL = 3600;        // JWKS cache TTL (refetched early on kid miss)
+    /** A forced JWKS refresh reuses a copy at most this old (seconds). */
+    private const JWKS_MIN_REFRESH = 60;
     private const LOGOUT_TOKEN_TTL = 300; // max age of a back-channel logout token
     /** Token kinds (RFC 8725 explicit typing) that are never an ID token or userinfo. */
     private const NOT_ID_TOKENS = [TokenType::LOGOUT, TokenType::ACCESS, TokenType::DPOP, TokenType::SECEVENT];
@@ -54,6 +56,9 @@ final class OidcProtocol implements ProtocolInterface
     private bool $usePkce;
     /** force re-authentication when the IdP session is older than this (0 = off) */
     private int $maxAge;
+
+    /** Ask for a new authentication, whatever session the IdP has (a step-up). */
+    private bool $forceAuthn;
     /** ask the IdP to POST the response back instead of putting it in the URL */
     private bool $formPost;
     /** @var string[] authentication context classes we require (empty = any) */
@@ -95,6 +100,60 @@ final class OidcProtocol implements ProtocolInterface
 
     /** @var string `sid` of the last validated ID token (IdP session id, for back-channel logout) */
     private string $lastSid = '';
+    /** The refresh token of the last login, '' when the IdP issued none. */
+    private string $lastRefreshToken = '';
+
+    /**
+     * Test seam: fn(string $url, ?string $postBody, string[] $headers): array{int,
+     * array<string,string>, string} answers in place of the network. Never set outside
+     * the unit tests.
+     *
+     * @var callable|null
+     */
+    public static $transport = null;
+
+    /**
+     * The protocol as an OIDC authentication server is configured.
+     *
+     * @param string $provider the server's name
+     * @param object $auth the server (OPNsense\Auth\SsoOidc)
+     * @param string $baseUrl where the firewall is reached, for the redirect URI and the
+     *        request objects it serves; '' for a caller that starts no login (a refresh)
+     * @param array $overrides settings replacing the server's own (a step-up's, StepUp)
+     */
+    public static function forServer(string $provider, object $auth, string $baseUrl, array $overrides = []): self
+    {
+        return new self($overrides + [
+            'provider' => $provider,
+            'issuer' => $auth->ssoIssuer,
+            'client_id' => $auth->ssoClientId,
+            'client_secret' => $auth->ssoClientSecret,
+            'scopes' => $auth->ssoScopes,
+            'username_claim' => $auth->ssoUsernameClaim,
+            'groups_claim' => $auth->ssoGroupsClaim,
+            'use_pkce' => $auth->ssoUsePkce,
+            'max_age' => $auth->ssoMaxAge,
+            'force_authn' => false,
+            'form_post' => $auth->ssoFormPost,
+            'use_par' => $auth->ssoUsePar,
+            'signed_request' => $auth->ssoSignedRequest,
+            'request_uri_base' => $auth->ssoRequestByReference && $baseUrl !== ''
+                ? $baseUrl . '/api/sso/oidc/request' : '',
+            'jarm' => $auth->ssoJarm,
+            'dpop' => $auth->ssoDpop,
+            'required_acr' => $auth->ssoRequiredAcr,
+            'extra_params' => $auth->ssoExtraParams,
+            'claims_request' => $auth->ssoClaimsRequest,
+            'graph_overage' => $auth->ssoGraphOverage,
+            'token_auth_method' => $auth->ssoTokenAuthMethod,
+            'assertion_alg' => $auth->ssoAssertionAlg,
+            'private_key' => $auth->ssoPrivateKey,
+            'private_key_id' => $auth->ssoPrivateKeyId,
+            'tls_cert' => $auth->ssoMtlsCert,
+            'tls_key' => $auth->ssoMtlsKey,
+            'redirect_uri' => $baseUrl !== '' ? $baseUrl . '/api/sso/oidc/callback' : '',
+        ]);
+    }
 
     /**
      * @param array $cfg issuer, client_id, client_secret, scopes[], username_claim,
@@ -111,6 +170,7 @@ final class OidcProtocol implements ProtocolInterface
         $this->redirectUri = (string)($cfg['redirect_uri'] ?? '');
         $this->usePkce = (bool)($cfg['use_pkce'] ?? true);
         $this->maxAge = max(0, (int)($cfg['max_age'] ?? 0));
+        $this->forceAuthn = (bool)($cfg['force_authn'] ?? false);
         $this->formPost = (bool)($cfg['form_post'] ?? false);
         $this->requiredAcr = array_values(array_filter(array_map(
             'strval',
@@ -154,7 +214,12 @@ final class OidcProtocol implements ProtocolInterface
         JWT::$leeway = self::LEEWAY;
     }
 
-    public function startLogin(string $returnUrl): string
+    /**
+     * @param string $loginHint the address the person typed on the sign-in page, so the
+     *        IdP can skip asking for it again (OIDC Core 3.1.2.1); only a plain address
+     *        is passed on
+     */
+    public function startLogin(string $returnUrl, string $loginHint = ''): string
     {
         $disco = $this->discover();
 
@@ -187,6 +252,10 @@ final class OidcProtocol implements ProtocolInterface
             $challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
             $params['code_challenge'] = $challenge;
             $params['code_challenge_method'] = 'S256';
+        }
+        $loginHint = \OPNsense\SSO\HomeRealm::loginHint($loginHint);
+        if ($loginHint !== '') {
+            $params['login_hint'] = $loginHint;
         }
         if ($this->maxAge > 0) {
             // Ask the IdP to re-authenticate anyone whose session there is older than
@@ -222,6 +291,13 @@ final class OidcProtocol implements ProtocolInterface
         // Operator extras (prompt, login_hint, ui_locales...). parseExtra
         // already dropped anything that would overwrite a parameter we depend on.
         $params += $this->extraParams;
+        if ($this->forceAuthn) {
+            // max_age alone lets through whoever signed in minutes ago -- or whoever sits
+            // down at their browser. Next to what the operator asks for (consent...), but
+            // never next to "none", which would ask for the opposite.
+            $asked = preg_split('/\s+/', (string)($params['prompt'] ?? ''), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+            $params['prompt'] = implode(' ', array_unique(array_merge(['login'], array_diff($asked, ['none']))));
+        }
         if ($this->signedRequest) {
             $params = $this->requestObject($disco, $params);
         }
@@ -287,6 +363,13 @@ final class OidcProtocol implements ProtocolInterface
     private function usePar(array $disco): bool
     {
         if (empty($disco['pushed_authorization_request_endpoint'])) {
+            if ($this->usePar) {
+                \OPNsense\SSO\Syslog::write(LOG_WARNING, sprintf(
+                    "os-sso oidc: PAR is on for '%s' but its IdP publishes no "
+                    . 'pushed_authorization_request_endpoint: the request goes through the browser',
+                    $this->issuer
+                ));
+            }
             return false;
         }
         return $this->usePar || !empty($disco['require_pushed_authorization_requests']);
@@ -422,9 +505,157 @@ final class OidcProtocol implements ProtocolInterface
         // The IdP's own session id, when it publishes one: what a back-channel logout
         // names, and more precise than the subject (one user, several sessions).
         $this->lastSid = isset($claims->sid) && is_scalar($claims->sid) ? (string)$claims->sid : '';
+        $this->lastRefreshToken = is_string($tokens['refresh_token'] ?? null) ? $tokens['refresh_token'] : '';
 
+        return $this->identityFrom($disco, (array)$claims, $tokens);
+    }
+
+    /**
+     * Ask the IdP whether it still stands behind a session, with the refresh token the
+     * login received (RFC 6749 section 6), and read the identity it vouches for now.
+     *
+     * @param string $refreshToken the token recorded with the session
+     * @param string $dpopKey the DPoP key the login used, '' without DPoP: a refresh
+     *        token bound to a key is only honoured with a proof by that key
+     * @return array{refresh_token:string,identity:?NormalizedIdentity,error:string} the
+     *         token to keep (rotated, or the same one), and the identity when the IdP sent
+     *         one back (an ID token or a userinfo answer), null when it only renewed
+     *         tokens. "error" says why there is none when userinfo should have given it:
+     *         that is no answer, not an IdP that still stands behind the session.
+     *         The caller compares its subject with the session's (OIDC Core section
+     *         12.2): one naming anyone else means the session is not this user's any more
+     * @throws OidcErrorResponse when the IdP refuses: "invalid_grant" means the session
+     *         or the account is gone there
+     * @throws \RuntimeException when it cannot be asked, or answers inconsistently
+     */
+    public function refresh(string $refreshToken, string $dpopKey): array
+    {
+        if ($refreshToken === '') {
+            throw new \RuntimeException('OIDC: no refresh token to revalidate with');
+        }
+        $disco = $this->discover();
+        // The new access token is bound to the same key, so userinfo wants its proof too.
+        $this->dpop = $dpopKey !== '' ? new DPoP($dpopKey) : null;
+        $tokens = $this->tokenRequest(
+            $disco,
+            ['grant_type' => 'refresh_token', 'refresh_token' => $refreshToken],
+            $this->dpop
+        );
+        $kept = is_string($tokens['refresh_token'] ?? null) && $tokens['refresh_token'] !== ''
+            ? $tokens['refresh_token'] : $refreshToken;
+
+        $claims = null;
+        $idToken = (string)($tokens['id_token'] ?? '');
+        if ($idToken !== '') {
+            $claims = (array)$this->validateIdToken($disco, $idToken, null, (string)($tokens['access_token'] ?? ''));
+        } elseif (!empty($tokens['access_token']) && !empty($disco['userinfo_endpoint'])) {
+            // No new ID token: the userinfo answer is the identity, subject included.
+            $claims = $this->fetchUserInfo(
+                $disco,
+                (string)$tokens['access_token'],
+                (string)($tokens['token_type'] ?? '')
+            );
+            if ($claims === null || $claims === []) {
+                return [
+                    'refresh_token' => $kept,
+                    'identity' => null,
+                    'error' => 'OIDC: no ID token, and no usable userinfo answer',
+                ];
+            }
+            $tokens['access_token'] = ''; // already used, nothing to enrich from
+        }
+        if ($claims === null) {
+            return ['refresh_token' => $kept, 'identity' => null, 'error' => ''];
+        }
+        return [
+            'refresh_token' => $kept,
+            'identity' => $this->identityFrom($disco, $claims, $tokens),
+            'error' => '',
+        ];
+    }
+
+    /**
+     * Begin a device authorization (RFC 8628 section 3.1): for a client with no browser,
+     * the IdP hands out a code the user enters on another device.
+     *
+     * @return array{device_code:string,user_code:string,verification_uri:string,
+     *         verification_uri_complete:string,expires_in:int,interval:int}
+     */
+    public function startDeviceAuthorization(): array
+    {
+        $disco = $this->discover();
+        $endpoint = (string)($disco['device_authorization_endpoint'] ?? '');
+        if ($endpoint === '') {
+            throw new \RuntimeException('OIDC: the IdP publishes no device_authorization_endpoint');
+        }
+        if (stripos($endpoint, 'https://') !== 0) {
+            throw new \RuntimeException('OIDC: refusing a non-https device_authorization_endpoint');
+        }
+        $json = $this->postToEndpoint($disco, $endpoint, ['scope' => implode(' ', (array)$this->scopes)]);
+        foreach (['device_code', 'user_code', 'verification_uri'] as $field) {
+            if (!is_string($json[$field] ?? null) || $json[$field] === '') {
+                throw new \RuntimeException('OIDC: the device authorization response has no ' . $field);
+            }
+        }
+        $complete = is_string($json['verification_uri_complete'] ?? null) ? $json['verification_uri_complete'] : '';
+        foreach (array_filter([$json['verification_uri'], $complete]) as $uri) {
+            if (stripos($uri, 'https://') !== 0) {
+                throw new \RuntimeException('OIDC: refusing a non-https verification URI');
+            }
+        }
+        return [
+            'device_code' => $json['device_code'],
+            'user_code' => $json['user_code'],
+            'verification_uri' => $json['verification_uri'],
+            'verification_uri_complete' => $complete,
+            'expires_in' => max(60, min(1800, (int)($json['expires_in'] ?? 600))),
+            'interval' => max(5, (int)($json['interval'] ?? 5)),
+        ];
+    }
+
+    /**
+     * Ask whether the user has approved a device authorization yet (RFC 8628 3.4).
+     *
+     * @return array{status:string,identity:?NormalizedIdentity} "authorization_pending"
+     *         or "slow_down" (ask again later, slower for the latter), or "ok" with the
+     *         identity read from the ID token it brought
+     * @throws OidcErrorResponse when the IdP says no for good (access_denied,
+     *         expired_token)
+     */
+    public function pollDeviceAuthorization(string $deviceCode): array
+    {
+        $disco = $this->discover();
+        try {
+            $tokens = $this->tokenRequest($disco, [
+                'grant_type' => 'urn:ietf:params:oauth:grant-type:device_code',
+                'device_code' => $deviceCode,
+            ]);
+        } catch (OidcErrorResponse $e) {
+            if (in_array($e->error, ['authorization_pending', 'slow_down'], true)) {
+                return ['status' => $e->error, 'identity' => null];
+            }
+            throw $e;
+        }
+        $idToken = (string)($tokens['id_token'] ?? '');
+        if ($idToken === '') {
+            throw new \RuntimeException('OIDC: the device grant returned no id_token');
+        }
+        // No authorization request, so no nonce to match (as for a refresh).
+        $claims = $this->validateIdToken($disco, $idToken, null, (string)($tokens['access_token'] ?? ''));
+        $this->lastIdToken = $idToken;
+        $this->lastSid = isset($claims->sid) && is_scalar($claims->sid) ? (string)$claims->sid : '';
+        return ['status' => 'ok', 'identity' => $this->identityFrom($disco, (array)$claims, $tokens)];
+    }
+
+    /**
+     * The identity behind verified claims: enriched from userinfo when there is an
+     * access token to ask with, and past Entra's group overage.
+     */
+    private function identityFrom(array $disco, array $claims, array $tokens): NormalizedIdentity
+    {
         // Optionally enrich from userinfo (groups/email often live there).
-        $merged = (array)$claims;
+        $merged = $claims;
+        $userInfo = [];
         if (!empty($tokens['access_token']) && !empty($disco['userinfo_endpoint'])) {
             $userInfo = $this->fetchUserInfo(
                 $disco,
@@ -436,7 +667,7 @@ final class OidcProtocol implements ProtocolInterface
                 // token `sub`; otherwise the response MUST NOT be used. Without this
                 // a substituted/mixed-up access token could enrich (and override)
                 // our authorization claims with a different subject's data.
-                $idSub = (string)($claims->sub ?? '');
+                $idSub = (string)($claims['sub'] ?? '');
                 if ($idSub === '' || !hash_equals($idSub, (string)($userInfo['sub'] ?? ''))) {
                     throw new \RuntimeException('OIDC: userinfo sub mismatch (response rejected)');
                 }
@@ -447,7 +678,12 @@ final class OidcProtocol implements ProtocolInterface
         // Entra ID replaces the groups with a pointer past ~200 of them; follow it.
         $merged = $this->resolveGroupOverage($disco, $merged);
 
-        return $this->toIdentity($merged);
+        $identity = $this->toIdentity($merged);
+        // No groups because the source that has them did not answer, or because the token
+        // only points at them and nobody followed: unknown, which is not "none".
+        $identity->groupsUnknown = ClaimPath::get($merged, $this->groupsClaim) === null
+            && ($userInfo === null || self::pointsAtGroups($merged, $this->groupsClaim));
+        return $identity;
     }
 
     /**
@@ -580,15 +816,22 @@ final class OidcProtocol implements ProtocolInterface
         try {
             $groups = $this->fetchOverageGroups($disco, $endpoint);
         } catch (\Throwable $e) {
-            syslog(LOG_WARNING, 'os-sso oidc: cannot resolve the group overage claim: ' . $e->getMessage());
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso oidc: cannot resolve the group overage claim: ' . $e->getMessage());
             return $claims;
         }
-        syslog(LOG_NOTICE, sprintf(
+        \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf(
             'os-sso oidc: resolved %d group(s) from the Entra overage claim',
             count($groups)
         ));
         $claims[$this->groupsClaim] = $groups;
         return $claims;
+    }
+
+    /** Whether the token says the groups are elsewhere (Entra's overage claim). */
+    private static function pointsAtGroups(array $claims, string $groupsClaim): bool
+    {
+        $names = (array)($claims['_claim_names'] ?? []);
+        return isset($names[$groupsClaim]) || isset($names['groups']);
     }
 
     /**
@@ -621,7 +864,7 @@ final class OidcProtocol implements ProtocolInterface
         $host = strtolower((string)(parse_url($endpoint, PHP_URL_HOST) ?? ''));
         if (stripos($endpoint, 'https://') !== 0 || !in_array($host, self::GRAPH_HOSTS, true)) {
             if ($endpoint !== '') {
-                syslog(LOG_WARNING, sprintf(
+                \OPNsense\SSO\Syslog::write(LOG_WARNING, sprintf(
                     'os-sso oidc: refusing an overage endpoint outside Microsoft Graph (%s)',
                     preg_replace('/[^\x20-\x7e]/', '', $endpoint)
                 ));
@@ -683,7 +926,7 @@ final class OidcProtocol implements ProtocolInterface
                 : '';
         }
         if ($url !== '') {
-            syslog(LOG_WARNING, sprintf(
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, sprintf(
                 'os-sso oidc: stopped following the group overage after %d pages',
                 self::MAX_OVERAGE_PAGES
             ));
@@ -738,6 +981,18 @@ final class OidcProtocol implements ProtocolInterface
             return null;
         }
         return $found;
+    }
+
+    /** The refresh token of the last login, '' when the IdP issued none. */
+    public function getLastRefreshToken(): string
+    {
+        return $this->lastRefreshToken;
+    }
+
+    /** The DPoP key of the last login (PEM), '' without DPoP: its tokens are bound to it. */
+    public function getLastDpopKey(): string
+    {
+        return $this->dpop !== null ? $this->dpop->privateKeyPem() : '';
     }
 
     public function getLastIdToken(): string
@@ -953,7 +1208,7 @@ final class OidcProtocol implements ProtocolInterface
     private function validateIdToken(
         array $disco,
         string $idToken,
-        string $sessionNonce,
+        ?string $sessionNonce,
         string $accessToken = ''
     ): object {
         // An OIDC ID token MUST be asymmetrically signed. decode() pins the key's
@@ -996,7 +1251,10 @@ final class OidcProtocol implements ProtocolInterface
         if (isset($claims->azp) && $claims->azp !== $this->clientId) {
             throw new \RuntimeException('OIDC: azp does not match client_id');
         }
-        if ($sessionNonce === '' || !hash_equals($sessionNonce, (string)($claims->nonce ?? ''))) {
+        // A refreshed ID token answers no authorization request, so it has no nonce to
+        // match (OIDC Core section 12.2): null says so, and only a refresh passes it.
+        $refreshed = $sessionNonce === null;
+        if (!$refreshed && ($sessionNonce === '' || !hash_equals($sessionNonce, (string)($claims->nonce ?? '')))) {
             throw new \RuntimeException('OIDC: nonce mismatch (possible replay)');
         }
         // OIDC Core requires exp (and iat) on an ID token. decode() only enforces
@@ -1011,7 +1269,9 @@ final class OidcProtocol implements ProtocolInterface
         // We asked for a recent authentication; check we got one. The IdP MUST return
         // auth_time when max_age was requested, so a missing claim is a failure, not
         // an excuse to accept a session of unknown age.
-        if ($this->maxAge > 0) {
+        // Not on a refresh: it carries the ORIGINAL authentication time on purpose, and
+        // max_age bounds how old a login may be, not how long its session lasts.
+        if ($this->maxAge > 0 && !$refreshed) {
             if (!isset($claims->auth_time)) {
                 throw new \RuntimeException('OIDC: max_age requested but the ID token has no auth_time');
             }
@@ -1232,7 +1492,11 @@ final class OidcProtocol implements ProtocolInterface
             throw new \RuntimeException('OIDC: discovery has no jwks_uri');
         }
         $cacheKey = 'jwks_' . $disco['jwks_uri'];
-        $raw = $force ? null : $this->cacheGet($cacheKey, self::JWKS_TTL);
+        // A forced refresh (a token naming a kid we do not have) still reuses a copy
+        // fetched in the last minute. The back-channel logout endpoint takes any JWT
+        // from anyone, so an unknown kid was a free way to make the firewall fetch the
+        // IdP's key set on every request; a rotated key is still picked up a minute on.
+        $raw = $this->cacheGet($cacheKey, $force ? self::JWKS_MIN_REFRESH : self::JWKS_TTL);
         if ($raw === null) {
             $raw = $this->httpGetJson((string)$disco['jwks_uri']);
             $this->cacheSet($cacheKey, $raw);
@@ -1272,7 +1536,7 @@ final class OidcProtocol implements ProtocolInterface
         try {
             $f = $this->cacheFile($key);
         } catch (\RuntimeException $e) {
-            syslog(LOG_WARNING, 'os-sso oidc: cache disabled: ' . $e->getMessage());
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso oidc: cache disabled: ' . $e->getMessage());
             return;
         }
         @file_put_contents($f, json_encode($data), LOCK_EX);
@@ -1351,9 +1615,11 @@ final class OidcProtocol implements ProtocolInterface
                 $nonce = $responseHeaders['dpop-nonce'];
                 continue;
             }
-            if ($status < 200 || $status >= 300 || !is_array($json) || isset($json['error'])) {
-                throw new \RuntimeException('OIDC: ' . $endpoint . ' returned: '
-                    . (is_array($json) && isset($json['error']) ? $json['error'] : 'HTTP ' . $status));
+            if (is_array($json) && isset($json['error']) && is_string($json['error'])) {
+                throw new OidcErrorResponse('OIDC: ' . $endpoint . ' returned: ' . $json['error'], $json['error']);
+            }
+            if ($status < 200 || $status >= 300 || !is_array($json)) {
+                throw new \RuntimeException('OIDC: ' . $endpoint . ' returned: HTTP ' . $status);
             }
             return $json;
         }
@@ -1374,14 +1640,16 @@ final class OidcProtocol implements ProtocolInterface
      * rather than JSON) made groups and email vanish with nothing to read anywhere, and
      * with required groups configured that is a refusal nobody can explain. So a
      * response we cannot use says so, and a signed one is simply verified and used.
+     *
+     * @return array|null null when there was no usable answer, which is not an empty one
      */
-    private function fetchUserInfo(array $disco, string $accessToken, string $tokenType = ''): array
+    private function fetchUserInfo(array $disco, string $accessToken, string $tokenType = ''): ?array
     {
         try {
             $resp = $this->userInfoRequest((string)$disco['userinfo_endpoint'], $accessToken, $tokenType);
         } catch (\Throwable $e) {
-            syslog(LOG_WARNING, 'os-sso oidc: the userinfo request failed: ' . $e->getMessage());
-            return [];
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso oidc: the userinfo request failed: ' . $e->getMessage());
+            return null;
         }
         $json = json_decode($resp, true);
         if (is_array($json)) {
@@ -1390,8 +1658,8 @@ final class OidcProtocol implements ProtocolInterface
         try {
             return $this->decodeSignedUserInfo($disco, trim($resp));
         } catch (\Throwable $e) {
-            syslog(LOG_WARNING, 'os-sso oidc: unusable userinfo response: ' . $e->getMessage());
-            return [];
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso oidc: unusable userinfo response: ' . $e->getMessage());
+            return null;
         }
     }
 
@@ -1470,7 +1738,7 @@ final class OidcProtocol implements ProtocolInterface
     private function toIdentity(array $claims): NormalizedIdentity
     {
         $id = new NormalizedIdentity('');
-        $id->subject = self::scalarClaim($claims['sub'] ?? '');
+        $id->subject = NormalizedIdentity::subject(self::scalarClaim($claims['sub'] ?? ''));
         $id->username = self::scalarClaim(ClaimPath::get($claims, $this->usernameClaim));
         $id->email = self::scalarClaim($claims['email'] ?? '');
         $id->emailVerified = filter_var($claims['email_verified'] ?? false, FILTER_VALIDATE_BOOL);
@@ -1530,6 +1798,9 @@ final class OidcProtocol implements ProtocolInterface
     {
         if (stripos($url, 'https://') !== 0) {
             throw new \RuntimeException('OIDC: refusing non-https endpoint ' . $url);
+        }
+        if (self::$transport !== null) {
+            return (self::$transport)($url, $postBody, $headers);
         }
         $ch = curl_init($url);
         curl_setopt_array($ch, [

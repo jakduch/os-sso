@@ -106,7 +106,7 @@ Backend::$observer = null;
 truthy($observedGrant, 'the registry entry already exists when OpenVPN receives approval');
 SessionRegistry::destroyAll();
 $sessions = StateDir::path('sessions');
-rmdir($sessions);
+truthy(rename($sessions, $sessions . '.aside'), 'move the registry away before blocking its directory');
 file_put_contents($sessions, 'block the session store, leave the config lock usable');
 try {
 	Backend::$calls = [];
@@ -114,7 +114,7 @@ try {
 	eq(['sso vpn_inspect'], array_column(Backend::$calls, 0), 'no positive verdict is sent when persistence fails');
 } finally {
 	unlink($sessions);
-	mkdir($sessions, 0700);
+	rename($sessions . '.aside', $sessions);
 }
 
 T::group('Last-admin protection retains pending group revocations');

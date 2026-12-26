@@ -99,3 +99,21 @@ eq(0, SessionRegistry::renameUser('alice', 'alicia'), 'and nothing is left under
 eq(1, SessionRegistry::destroyWhere(fn(array $e) => ($e['username'] ?? '') === 'alicia'), 'so ending the new name\'s sessions finds it');
 eq(['bob'], array_column(SessionRegistry::listActive(), 'username'), 'and the other account\'s is untouched');
 clearRegistry();
+
+T::group('SessionRegistry: a VPN revocation uses the exact client username, not the certificate');
+
+clearRegistry();
+SessionRegistry::recordGrant([
+    'kind' => SessionRegistry::VPN, 'username' => 'alice', 'provider' => 'kc',
+    'vpn_username' => 'alice', 'vpn_cn' => 'laptop-42', 'lifetime' => 900,
+]);
+\OPNsense\Core\Backend::$calls = [];
+\OPNsense\Core\Backend::$answers['sso vpn_kill'] = '{"status": "ok", "killed": 0, "instances": 1}';
+eq(1, SessionRegistry::destroyWhere(fn(array $e) => ($e['username'] ?? '') === 'alice'), 'the record is ended');
+eq(
+    [['sso vpn_kill', ['alice']]],
+    \OPNsense\Core\Backend::$calls,
+    'by the exact username only'
+);
+unset(\OPNsense\Core\Backend::$answers['sso vpn_kill']);
+clearRegistry();

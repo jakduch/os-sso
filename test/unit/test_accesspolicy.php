@@ -47,10 +47,20 @@ if (!stateDirUsable()) {
         ],
         [['name' => 'admins', 'gid' => '1999', 'member' => '2201']]
     );
+    $unknown = policyIdentity([]);
+    $unknown->groupsUnknown = true;
+    throws(fn() => AccessPolicy::assert(['vpn'], $unknown, true), 'could not give the groups', 'groups the IdP could not give: the login is refused');
+    eq('', (string)Tree::user($root, 'alice')->disabled, 'but the account is left alone');
+    nothrow(fn() => AccessPolicy::assert([], $unknown, true), 'and a provider that requires none lets it in');
     throws(fn() => AccessPolicy::assert(['vpn'], policyIdentity(['staff']), true), 'none of the groups required', 'the login is refused');
     eq('1', (string)Tree::user($root, 'alice')->disabled, 'and the account it maps to is disabled');
     truthy(Deprovisioner::isDeprovisioned(Tree::user($root, 'alice')), 'marked as disabled by os-sso, so it can come back');
+    foreach (['kc', 'local-saml'] as $provider) {
+        \OPNsense\SSO\SessionRegistry::recordGrant(['kind' => 'vpn', 'username' => 'boss', 'provider' => $provider, 'sub' => 'x', 'vpn_cn' => 'boss']);
+    }
     falsy(Deprovisioner::disableFor(policyIdentity([], 'sub-b', 'boss')), 'a member of admins is never disabled');
+    eq(['local-saml'], array_column(\OPNsense\SSO\SessionRegistry::listActive(), 'provider'), 'but what the refusing provider opened on it ends, and only that');
+    \OPNsense\SSO\SessionRegistry::destroyAll();
     eq('', (string)Tree::user($root, 'boss')->disabled, 'and stays enabled');
     falsy(Deprovisioner::disableFor(policyIdentity([], 'sub-c', 'carol')), 'nor one with a local password of its own');
     falsy(Deprovisioner::disableFor(policyIdentity([], '', 'alice')), 'and nothing happens without a subject to match on');

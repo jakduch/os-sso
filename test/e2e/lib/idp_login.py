@@ -41,11 +41,20 @@ def start(session, gui, protocol, provider, start_url=None):
         f"{gui}/api/sso/{protocol}/login?provider={urllib.parse.quote(provider)}"
     )
     first = session.get(url, allow_redirects=False)
+    # A VPN login first asks whether the user started that connection: answer the
+    # confirmation page the way a browser would, by posting its form back.
+    confirm = re.search(r"name='vpn_token' value='([0-9a-f]+)'", first.text or "")
+    if first.status_code == 200 and confirm:
+        action = re.search(r"<form method='post' action='([^']+)'", first.text)
+        target = urllib.parse.urljoin(url, html.unescape(action.group(1)))
+        first = session.post(target, data={"vpn_token": confirm.group(1)}, allow_redirects=False,
+                             headers={"Sec-Fetch-Dest": "document", "Sec-Fetch-Mode": "navigate"})
     if first.status_code != 302:
         raise CeremonyError(
             f"login endpoint returned {first.status_code}, not a redirect to the IdP"
         )
-    return session.get(first.headers["location"], allow_redirects=True)
+    # A relative Location is valid (RFC 9110) and a browser resolves it; so do we.
+    return session.get(urllib.parse.urljoin(url, first.headers["location"]), allow_redirects=True)
 
 
 def keycloak_authenticate(session, page, user, password):
@@ -133,6 +142,10 @@ def follow_to_firewall(session, response, gui, resume=None):
     unstick the walk when the IdP parks the browser on a page of its own.
     """
     for _ in range(12):
+        # Already the firewall's answer (Authentik posts the SAML form from inside its
+        # flow): that is the result. Following it would report the page after it.
+        if response.url.startswith(gui):
+            return response
         if response.status_code in (301, 302, 303, 307, 308):
             target = urllib.parse.urljoin(response.url, response.headers["location"])
             if target.startswith(gui):

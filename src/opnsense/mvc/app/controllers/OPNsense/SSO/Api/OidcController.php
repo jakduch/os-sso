@@ -9,9 +9,11 @@ namespace OPNsense\SSO\Api;
 
 use OPNsense\Auth\AuthenticationFactory;
 use OPNsense\Base\ApiControllerBase;
+use OPNsense\SSO\AuditLog;
+use OPNsense\SSO\NormalizedIdentity;
 use OPNsense\SSO\AccessPolicy;
 use OPNsense\SSO\IdentityMapper;
-use OPNsense\SSO\GroupMapper;
+use OPNsense\SSO\StepUp;
 use OPNsense\SSO\SessionEstablisher;
 use OPNsense\SSO\SignedInLogin;
 use OPNsense\SSO\SessionRegistry;
@@ -22,11 +24,13 @@ use OPNsense\SSO\FaviconProxy;
 use OPNsense\SSO\HtmlPage;
 use OPNsense\SSO\LogoutGuard;
 use OPNsense\SSO\NavigationGuard;
+use OPNsense\SSO\RateLimited;
 use OPNsense\SSO\RateLimiter;
 use OPNsense\SSO\RequestObjectStore;
 use OPNsense\SSO\ReturnUrl;
 use OPNsense\SSO\ServiceScope;
 use OPNsense\SSO\SiteUrl;
+use OPNsense\SSO\VpnLoginGuard;
 use OPNsense\SSO\Protocol\OidcProtocol;
 
 /**
@@ -37,6 +41,12 @@ use OPNsense\SSO\Protocol\OidcProtocol;
  */
 class OidcController extends ApiControllerBase
 {
+    /**
+     * The identity the IdP vouched for, once verified: a login refused after that point
+     * logs who it was, so an operator can link the account by hand (SSO Account Links).
+     */
+    private ?NormalizedIdentity $verified = null;
+
     public function doAuth()
     {
         return true;
@@ -56,7 +66,10 @@ class OidcController extends ApiControllerBase
     /** GET /api/sso/oidc/login?provider=<name> */
     public function loginAction()
     {
-        if ($this->session->get('Username') !== null) {
+        // A step-up is a login by someone already signed in, on purpose (StepUp).
+        $stepUp = (string)($this->request->get('stepup') ?? '') === '1';
+        $signedIn = (string)($this->session->get('Username') ?? '');
+        if ($signedIn !== '' && !$stepUp) {
             // A WebGUI login link opened by someone already signed in lands where the
             // login would have; VPN, portal and non-navigation requests are refused.
             $to = SignedInLogin::landing(
@@ -97,10 +110,25 @@ class OidcController extends ApiControllerBase
             // offered for it. Checked here so a ceremony that could not be honoured is
             // never started, and again at the callback, which is where it binds.
             ServiceScope::assert((array)$auth->ssoServices, self::serviceFor($vpn, $cp), (string)$provider);
+            if ($stepUp) {
+                StepUp::assertAllowed($auth, $vpn, $cp);
+            }
+            if ($vpn !== '' && !VpnLoginGuard::confirmed($vpn)) {
+                $page = VpnLoginGuard::page(
+                    $vpn,
+                    '/api/sso/oidc/login?' . http_build_query(['provider' => (string)$provider, 'vpn' => $vpn]),
+                    $this->clientIp()
+                );
+                session_write_close();
+                $this->html();
+                return $page;
+            }
 
-            $protocol = $this->protocolFor($provider, $auth);
+            $protocol = $this->protocolFor($provider, $auth, $stepUp);
             $returnUrl = (string)($this->request->get('url') ?? '/');
-            $url = $protocol->startLogin($returnUrl);
+            // Set by the e-mail box of the sign-in page (DiscoveryController); a plain
+            // address only, anything else is dropped rather than sent to the IdP.
+            $url = $protocol->startLogin($returnUrl, (string)($this->request->get('login_hint') ?? ''));
 
             // Validated here, at the door: the portal page filters it too, but a
             // crafted login link never goes through the portal page.
@@ -119,6 +147,7 @@ class OidcController extends ApiControllerBase
                 'vpn' => $vpn,
                 'cp' => $cp,
                 'cpurl' => $cpurl,
+                'stepup' => $stepUp ? $signedIn ?: '*' : '',
             ]);
         } catch (\Throwable $e) {
             return $this->fail($e);
@@ -131,10 +160,9 @@ class OidcController extends ApiControllerBase
     /** GET|POST /api/sso/oidc/callback (POST with response_mode=form_post) */
     public function callbackAction()
     {
-        if ($this->session->get('Username') !== null) {
-            $this->response->setStatusCode(400, 'Bad Request');
-            return gettext('Already logged in.');
-        }
+        // Only a step-up comes back to a browser that is signed in; checked once its
+        // flow is known, below.
+        $signedIn = $this->session->get('Username') !== null;
         $this->startSession();
         // form_post delivers the same parameters in the body instead of the query.
         $response = ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST' && !empty($_POST) ? $_POST : $_GET;
@@ -153,11 +181,19 @@ class OidcController extends ApiControllerBase
                     'OIDC: unknown or expired login (older than 10 minutes, or started in another browser)'
                 );
             }
+            // The account that started a step-up, '*' when nobody was signed in then.
+            $stepUp = (string)($flow['stepup'] ?? '');
+            if ($signedIn && $stepUp === '') {
+                session_write_close();
+                $this->response->setStatusCode(400, 'Bad Request');
+                return gettext('Already logged in.');
+            }
             $provider = (string)$flow['provider'];
             $auth = $this->authServer($provider);
-            $protocol = $this->protocolFor($provider, $auth);
+            $protocol = $this->protocolFor($provider, $auth, $stepUp !== '');
 
             $identity = $protocol->handleCallback($response);
+            $this->verified = $identity;
             $identity->authServer = (string)$provider;
 
             $cp = (string)($flow['cp'] ?? '');
@@ -167,6 +203,9 @@ class OidcController extends ApiControllerBase
             // offered for. Asserted again here, not only at /login: this is the request
             // that authorizes something.
             ServiceScope::assert((array)$auth->ssoServices, self::serviceFor($vpn, $cp), (string)$provider);
+            if ($stepUp !== '') {
+                StepUp::assertAllowed($auth, $vpn, $cp);
+            }
 
             // Provider-level door policy, before ANY path below (captive portal, VPN
             // or WebGUI) and before any local account is touched or created.
@@ -181,7 +220,8 @@ class OidcController extends ApiControllerBase
                     $cp,
                     (string)$provider,
                     $identity,
-                    (string)($_SERVER['REMOTE_ADDR'] ?? '')
+                    (string)($_SERVER['REMOTE_ADDR'] ?? ''),
+                    CaptivePortalAuthorizer::timeoutFor($auth, $identity)
                 );
                 // Record what was granted, so a back-channel logout, a SCIM
                 // deactivation or an administrator can take it back -- and give the
@@ -192,18 +232,17 @@ class OidcController extends ApiControllerBase
                     'sub' => $identity->subject,
                     'sid' => $protocol->getLastSessionId(),
                     'lifetime' => (int)$auth->ssoSessionLifetime,
-                ]);
+                ] + $this->revalidation($auth, $protocol, (string)$provider));
                 session_write_close();
                 // This page bounces off-site; our own URL holds the code and state.
                 $this->html("'self'", false, ['Referrer-Policy' => 'no-referrer']);
                 return CaptivePortalAuthorizer::donePage($cpRes['username'], $cpurl);
             }
 
+            $now = time();
+            $startedBy = $stepUp === '*' ? '' : $stepUp;
             $mapper = new IdentityMapper(
-                new GroupMapper(
-                    GroupMapper::parseMap((string)$auth->ssoGroupMap),
-                    (bool)$auth->ssoGroupSync
-                ),
+                StepUp::mapper($auth, $stepUp !== '', $now, $startedBy),
                 strictBinding: (bool)$auth->ssoStrictBinding
             );
             $username = $mapper->resolve(
@@ -221,24 +260,30 @@ class OidcController extends ApiControllerBase
                     'sub' => $identity->subject,
                     'sid' => $protocol->getLastSessionId(),
                     'lifetime' => (int)$auth->ssoSessionLifetime,
-                ]);
+                ] + $this->revalidation($auth, $protocol, (string)$provider));
                 session_write_close();
                 $this->html();
                 return VpnAuthorizer::donePage($username);
             }
 
+            if ($stepUp !== '') {
+                StepUp::assertSameAccount($startedBy, $username);
+            }
             (new SessionEstablisher())->establish($username, (string)$provider, [
                 'issuer' => $protocol->getIssuer(),
                 'sub' => $identity->subject,
                 'sid' => $protocol->getLastSessionId(),
                 'lifetime' => (int)$auth->ssoSessionLifetime,
-            ]);
+            ] + $this->revalidation($auth, $protocol, (string)$provider));
             // Keep what RP-initiated logout (SLO) needs, in the fresh session.
             $_SESSION['sso_logout'] = [
                 'type' => 'oidc',
                 'provider' => (string)$provider,
                 'id_token' => $protocol->getLastIdToken(),
             ];
+            if ($stepUp !== '') {
+                StepUp::audit($username, (string)$provider, StepUp::until($auth, $now));
+            }
             $returnUrl = $this->landing($protocol->consumeReturnUrl(), $auth);
         } catch (\Throwable $e) {
             return $this->fail($e);
@@ -288,7 +333,9 @@ class OidcController extends ApiControllerBase
             );
         } catch (\Throwable $e) {
             // A provider with no client key simply has no JWKS to publish.
-            syslog(LOG_NOTICE, 'os-sso oidc jwks: ' . $e->getMessage());
+            if (!$e instanceof RateLimited) {
+                \OPNsense\SSO\Syslog::write(LOG_NOTICE, 'os-sso oidc jwks: ' . $e->getMessage());
+            }
             $this->response->setStatusCode(404, 'Not Found');
             return '';
         }
@@ -310,7 +357,9 @@ class OidcController extends ApiControllerBase
             RateLimiter::hit('oidc-request', $this->clientIp(), 120);
             $jwt = RequestObjectStore::get((string)$this->request->get('id'));
         } catch (\Throwable $e) {
-            syslog(LOG_NOTICE, 'os-sso oidc request object: ' . $e->getMessage());
+            if (!$e instanceof RateLimited) {
+                \OPNsense\SSO\Syslog::write(LOG_NOTICE, 'os-sso oidc request object: ' . $e->getMessage());
+            }
             $jwt = null;
         }
         if ($jwt === null) {
@@ -350,13 +399,15 @@ class OidcController extends ApiControllerBase
                 $subject['sid'],
                 (string)$provider
             );
-            syslog(LOG_NOTICE, sprintf(
+            \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf(
                 'os-sso oidc: back-channel logout from %s ended %d session(s)',
                 (string)$provider,
                 $ended
             ));
         } catch (\Throwable $e) {
-            syslog(LOG_ERR, 'os-sso oidc backchannel: ' . $e->getMessage());
+            if (!$e instanceof RateLimited) {
+                \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso oidc backchannel: ' . $e->getMessage());
+            }
             $this->response->setStatusCode(400, 'Bad Request');
             return '';
         }
@@ -389,13 +440,15 @@ class OidcController extends ApiControllerBase
             );
             $sid = $protocol->frontChannelSid($_GET);
             $ended = SessionRegistry::destroyForSubject($protocol->getIssuer(), '', $sid, (string)$provider);
-            syslog(LOG_NOTICE, sprintf(
+            \OPNsense\SSO\Syslog::write(LOG_NOTICE, sprintf(
                 'os-sso oidc: front-channel logout from %s ended %d session(s)',
                 (string)$provider,
                 $ended
             ));
         } catch (\Throwable $e) {
-            syslog(LOG_ERR, 'os-sso oidc frontchannel: ' . $e->getMessage());
+            if (!$e instanceof RateLimited) {
+                \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso oidc frontchannel: ' . $e->getMessage());
+            }
             $this->response->setStatusCode(400, 'Bad Request');
             return '';
         }
@@ -428,7 +481,7 @@ class OidcController extends ApiControllerBase
                 );
             }
         } catch (\Throwable $e) {
-            syslog(LOG_ERR, 'os-sso oidc logout: ' . $e->getMessage());
+            \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso oidc logout: ' . $e->getMessage());
         }
 
         SessionEstablisher::destroyCurrent();
@@ -491,38 +544,37 @@ class OidcController extends ApiControllerBase
         return (time() - (int)($flow['ts'] ?? 0)) > self::FLOW_TTL ? null : $flow;
     }
 
-    private function protocolFor($provider, $auth = null): OidcProtocol
+    /**
+     * What the session record needs for the sweeper to revalidate it with the IdP:
+     * nothing unless the provider asks for it, so no refresh token sits on disk for one
+     * that does not.
+     */
+    private function revalidation($auth, OidcProtocol $protocol, string $provider): array
+    {
+        if ((int)($auth->ssoRevalidateMinutes ?? 0) <= 0) {
+            return [];
+        }
+        $token = $protocol->getLastRefreshToken();
+        if ($token === '') {
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, sprintf(
+                "os-sso: '%s' revalidates its sessions but the IdP issued no refresh token "
+                    . '(offline_access scope?): this session will not be revalidated',
+                $provider
+            ));
+            return [];
+        }
+        return ['refresh_token' => $token, 'dpop_key' => $protocol->getLastDpopKey()];
+    }
+
+    private function protocolFor($provider, $auth = null, bool $stepUp = false): OidcProtocol
     {
         $auth = $auth ?? $this->authServer($provider);
-        return new OidcProtocol([
-            'provider' => (string)$provider,
-            'issuer' => $auth->ssoIssuer,
-            'client_id' => $auth->ssoClientId,
-            'client_secret' => $auth->ssoClientSecret,
-            'scopes' => $auth->ssoScopes,
-            'username_claim' => $auth->ssoUsernameClaim,
-            'groups_claim' => $auth->ssoGroupsClaim,
-            'use_pkce' => $auth->ssoUsePkce,
-            'max_age' => $auth->ssoMaxAge,
-            'form_post' => $auth->ssoFormPost,
-            'use_par' => $auth->ssoUsePar,
-            'signed_request' => $auth->ssoSignedRequest,
-            'request_uri_base' => $auth->ssoRequestByReference
-                ? $this->baseUrlFor($auth) . '/api/sso/oidc/request' : '',
-            'jarm' => $auth->ssoJarm,
-            'dpop' => $auth->ssoDpop,
-            'required_acr' => $auth->ssoRequiredAcr,
-            'extra_params' => $auth->ssoExtraParams,
-            'claims_request' => $auth->ssoClaimsRequest,
-            'graph_overage' => $auth->ssoGraphOverage,
-            'token_auth_method' => $auth->ssoTokenAuthMethod,
-            'assertion_alg' => $auth->ssoAssertionAlg,
-            'private_key' => $auth->ssoPrivateKey,
-            'private_key_id' => $auth->ssoPrivateKeyId,
-            'tls_cert' => $auth->ssoMtlsCert,
-            'tls_key' => $auth->ssoMtlsKey,
-            'redirect_uri' => $this->baseUrlFor($auth) . '/api/sso/oidc/callback',
-        ]);
+        return OidcProtocol::forServer(
+            (string)$provider,
+            $auth,
+            $this->baseUrlFor($auth),
+            $stepUp ? StepUp::protocolOverrides($auth) : []
+        );
     }
 
     /** Post-login landing path: requested page, else the configured default (ReturnUrl). */
@@ -588,9 +640,22 @@ class OidcController extends ApiControllerBase
 
     private function fail(\Throwable $e): string
     {
+        if ($e instanceof RateLimited) {
+            $this->response->setStatusCode(429, 'Too Many Requests');
+            $this->response->setHeader('Retry-After', '60');
+            return gettext('SSO login failed. See the firewall system log for details.');
+        }
         // Detail goes to the log only; the unauthenticated caller gets a generic
         // message (avoid reflecting internal error text).
-        syslog(LOG_ERR, 'os-sso oidc: ' . $e->getMessage());
+        \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso oidc: ' . $e->getMessage());
+        AuditLog::event('login_failure', [
+            'protocol' => 'oidc',
+            'provider' => (string)($this->request->get('provider') ?? ''),
+            'ip' => $this->clientIp(),
+            'user' => $this->verified?->username,
+            'subject' => $this->verified?->subject,
+            'reason' => $e->getMessage(),
+        ], LOG_WARNING);
         $this->response->setStatusCode(400, 'Bad Request');
         return gettext('SSO login failed. See the firewall system log for details.');
     }

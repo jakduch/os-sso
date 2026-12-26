@@ -8,6 +8,7 @@
 namespace OPNsense\SSO;
 
 use OPNsense\Core\Backend;
+use OPNsense\Core\Config;
 
 /**
  * A record of everything os-sso granted -- a WebGUI session, a captive-portal client on
@@ -31,6 +32,8 @@ final class SessionRegistry
 {
     /** What a record grants, and therefore how it is taken away. */
     public const WEBGUI = 'webgui';
+    /** Cause for a record whose PHP session ended on its own: forgotten, not revoked. */
+    private const GONE = 'gone';
     public const PORTAL = 'portal';
     public const VPN = 'vpn';
 
@@ -48,7 +51,8 @@ final class SessionRegistry
     /**
      * Remember the session just established. Call with the native session active.
      *
-     * @param array $meta provider, issuer, sub, sid (IdP session id), lifetime (s)
+     * @param array $meta provider, issuer, sub, sid (IdP session id), lifetime (s), and
+     *        refresh_token + dpop_key when the provider revalidates its sessions
      */
     public static function record(array $meta): bool
     {
@@ -74,7 +78,7 @@ final class SessionRegistry
             'sid' => (string)($meta['sid'] ?? ''),
             'started' => time(),
             'expires_at' => $lifetime > 0 ? time() + $lifetime : 0,
-        ] + self::accountReference($meta, true));
+        ] + self::accountReference($meta, true) + self::refreshOf($meta));
     }
 
     /**
@@ -111,9 +115,9 @@ final class SessionRegistry
         if (!in_array($kind, [self::PORTAL, self::VPN], true)) {
             return null;
         }
+        $id = hash('sha256', $kind . '|' . bin2hex(random_bytes(16)));
         $lifetime = max(0, (int)($meta['lifetime'] ?? 0));
-        $handle = hash('sha256', $kind . '|' . bin2hex(random_bytes(16)));
-        $written = self::write($handle, [
+        $written = self::write($id, [
             'kind' => $kind,
             'username' => (string)($meta['username'] ?? ''),
             'provider' => (string)($meta['provider'] ?? ''),
@@ -126,8 +130,61 @@ final class SessionRegistry
             'vpn_username' => (string)($meta['vpn_username'] ?? $meta['vpn_cn'] ?? ''),
             'started' => time(),
             'expires_at' => time() + ($lifetime > 0 ? min($lifetime, self::GRANT_TTL) : self::GRANT_TTL),
-        ] + self::accountReference($meta, $kind === self::VPN));
-        return $written ? $handle : null;
+        ] + self::accountReference($meta, $kind === self::VPN) + self::refreshOf($meta));
+        return $written ? $id : null;
+    }
+
+    /**
+     * What a revalidation needs, kept with the record: the refresh token, the DPoP key
+     * it may be bound to, and when the IdP was last asked.
+     *
+     * Secrets, on disk: the record is 0600 in a 0700 directory, as the session files the
+     * WebGUI keeps are, and listActive() never hands them out.
+     */
+    private static function refreshOf(array $meta): array
+    {
+        $token = (string)($meta['refresh_token'] ?? '');
+        if ($token === '') {
+            return [];
+        }
+        return ['refresh' => ['token' => $token, 'dpop' => (string)($meta['dpop_key'] ?? ''), 'checked' => time()]];
+    }
+
+    /**
+     * The records a revalidation can ask the IdP about.
+     *
+     * @return array<string,array> handle => entry
+     */
+    public static function refreshable(): array
+    {
+        $out = [];
+        foreach (self::entries() as $entry) {
+            if ((string)($entry['refresh']['token'] ?? '') !== '' && empty($entry['revocation_pending'])) {
+                $out[(string)$entry['id']] = $entry;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Keep what a revalidation got back (a rotated token, the time it asked) -- unless
+     * the record went away meanwhile: a session that ended must not come back.
+     */
+    public static function keepRefresh(string $id, array $refresh): bool
+    {
+        if (!preg_match('/^[a-f0-9]{64}$/', $id)) {
+            return false;
+        }
+        return self::mutate(function () use ($id, $refresh): bool {
+            foreach (self::entries() as $entry) {
+                if ((string)$entry['id'] === $id && empty($entry['revocation_pending'])) {
+                    unset($entry['id']);
+                    $entry['refresh'] = $refresh;
+                    return self::writeLocked($id, $entry);
+                }
+            }
+            return false;
+        }, false);
     }
 
 	/** Pins grants to an existing local account while allowing accountless portal guests. */
@@ -157,12 +214,42 @@ final class SessionRegistry
      *         file, an idle timeout and an account behind it -- and not fine for a grant
      *         whose record is the ONLY handle anything has on it.
      */
+    private static function mutate(callable $action, mixed $failure): mixed
+    {
+        try {
+            $lock = @fopen(StateDir::path('sessions') . '/registry.lock', 'c');
+        } catch (\RuntimeException $error) {
+            return $failure;
+        }
+        if ($lock === false) {
+            return $failure;
+        }
+        try {
+            if (!flock($lock, LOCK_EX)) {
+                return $failure;
+            }
+            @chmod(StateDir::path('sessions') . '/registry.lock', 0600);
+            try {
+                return $action();
+            } finally {
+                flock($lock, LOCK_UN);
+            }
+        } finally {
+            fclose($lock);
+        }
+    }
+
     private static function write(string $handle, array $entry): bool
+    {
+        return self::mutate(fn() => self::writeLocked($handle, $entry), false);
+    }
+
+    private static function writeLocked(string $handle, array $entry): bool
     {
         try {
             $file = StateDir::path('sessions') . '/' . $handle . '.json';
         } catch (\RuntimeException $e) {
-            syslog(LOG_WARNING, 'os-sso: cannot record the session: ' . $e->getMessage());
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso: cannot record the session: ' . $e->getMessage());
             return false;
         }
         $data = json_encode($entry);
@@ -172,11 +259,11 @@ final class SessionRegistry
         $temporary = $file . '.' . bin2hex(random_bytes(8)) . '.tmp';
         try {
             if (@file_put_contents($temporary, $data, LOCK_EX) !== strlen($data)) {
-                syslog(LOG_WARNING, 'os-sso: cannot write the complete session record');
+                \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso: cannot write the complete session record');
                 return false;
             }
             if (!@chmod($temporary, 0600) || !@rename($temporary, $file)) {
-                syslog(LOG_WARNING, 'os-sso: cannot publish the session record');
+                \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso: cannot publish the session record');
                 return false;
             }
             return true;
@@ -190,40 +277,47 @@ final class SessionRegistry
     /** Drop the record for a session that ended normally. */
     public static function forget(string $sessionId): void
     {
-        try {
+        self::mutate(function () use ($sessionId) {
             @unlink(self::recordFile($sessionId));
-        } catch (\RuntimeException $e) {
-            // nothing to clean up
-        }
+        }, null);
     }
 
     /**
      * End every recorded session matching a filter, deleting the PHP session file.
      *
-     * @param callable $matches fn(array $entry): bool
+     * @param callable $matches fn(array $entry): bool|string -- a string is the cause
+     *                 for that entry, overriding $cause
+     * @param string $cause why, for the audit log (scim_deactivated, idp_logout, …)
      * @return int how many sessions were ended
      */
-    public static function destroyWhere(callable $matches): int
+    public static function destroyWhere(callable $matches, string $cause = 'revoked'): int
+    {
+        return self::mutate(fn() => self::destroyWhereLocked($matches, $cause), 0);
+    }
+
+    private static function destroyWhereLocked(callable $matches, string $cause): int
     {
         $killed = 0;
         foreach (self::entries() as $file => $entry) {
-            if (!$matches($entry)) {
+            $verdict = $matches($entry);
+            if ($verdict === false || $verdict === null || $verdict === '') {
                 continue;
             }
             try {
-                $revoked = self::revoke($entry);
+                $revoked = self::revoke($entry, is_string($verdict) ? $verdict : $cause);
             } catch (\Throwable $error) {
-                syslog(LOG_ERR, 'os-sso: revocation backend failed: ' . $error->getMessage());
+                \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso: revocation backend failed: ' . $error->getMessage());
                 $revoked = false;
             }
             if (!$revoked) {
                 $entry['revocation_pending'] = true;
                 unset($entry['id']);
-                self::write(basename($file, '.json'), $entry);
-                syslog(LOG_ERR, 'os-sso: revocation failed; retaining the session record for retry');
+                self::writeLocked(basename($file, '.json'), $entry);
+                \OPNsense\SSO\Syslog::write(LOG_ERR, 'os-sso: revocation failed; retaining the session record for retry');
                 continue;
             }
             if (@unlink($file) || !is_file($file)) {
+                self::auditRevocation($entry, is_string($verdict) ? $verdict : $cause);
                 $killed++;
             }
         }
@@ -242,6 +336,11 @@ final class SessionRegistry
         if ($from === '' || $to === '' || $from === $to) {
             return 0;
         }
+        return self::mutate(fn() => self::renameUserLocked($from, $to), 0);
+    }
+
+    private static function renameUserLocked(string $from, string $to): int
+    {
         $renamed = 0;
         foreach (self::entries() as $file => $entry) {
             if ((string)($entry['username'] ?? '') !== $from) {
@@ -249,7 +348,7 @@ final class SessionRegistry
             }
             unset($entry['id']); // added by entries(), not stored
             $entry['username'] = $to;
-            if (self::write(basename($file, '.json'), $entry)) {
+            if (self::writeLocked(basename($file, '.json'), $entry)) {
                 $renamed++;
             }
         }
@@ -264,9 +363,10 @@ final class SessionRegistry
      * (which also removes the client's address from the zone's pf table), or ask it to
      * kill the tunnels of that common name.
      */
-    private static function revoke(array $entry): bool
+    private static function revoke(array $entry, string $cause): bool
     {
-        switch ((string)($entry['kind'] ?? self::WEBGUI)) {
+        $kind = (string)($entry['kind'] ?? self::WEBGUI);
+        switch ($kind) {
             case self::PORTAL:
                 $session = (string)($entry['cp_session'] ?? '');
                 if ($session === '') {
@@ -284,7 +384,17 @@ final class SessionRegistry
                     return false;
                 }
                 $response = json_decode((string)(new Backend())->configdpRun('sso vpn_kill', [$clientUsername]), true);
-                return is_array($response) && ($response['status'] ?? '') === 'ok';
+                if (!is_array($response) || ($response['status'] ?? '') !== 'ok') {
+                    return false; // incomplete management response must be retried
+                }
+                if ((int)($response['killed'] ?? 0) === 0) {
+                    AuditLog::event('revocation_missed', [
+                        'service' => self::VPN, 'user' => (string)($entry['username'] ?? ''),
+                        'vpn_username' => $clientUsername, 'ip' => '',
+                    ], LOG_WARNING);
+                }
+                return true; // complete status scan: a missing client is already disconnected
+
             default:
                 $target = (string)($entry['file'] ?? '');
                 if ($target === '' || !str_starts_with(basename($target), 'sess_')) {
@@ -294,28 +404,46 @@ final class SessionRegistry
         }
     }
 
+    private static function auditRevocation(array $entry, string $cause): void
+    {
+        $kind = (string)($entry['kind'] ?? self::WEBGUI);
+        // A WebGUI record whose PHP session already ended (logout, idle timeout) is
+        // bookkeeping, not a revocation: nothing is taken from anyone.
+        if ($cause !== self::GONE) {
+            AuditLog::event('session_revoked', [
+                'service' => $kind,
+                'user' => (string)($entry['username'] ?? ''),
+                'provider' => (string)($entry['provider'] ?? ''),
+                'cause' => $cause,
+                'ip' => '',
+            ]);
+        }
+    }
+
     /**
      * End sessions that reached their absolute lifetime, and forget records whose
-     * PHP session is already gone (idle timeout, logout, session GC).
+     * PHP session is already gone (logout, session GC) or idle past the WebGUI timeout.
      *
+     * @param int|null $idle the WebGUI idle timeout in seconds (default: core's setting)
      * @return int sessions ended
      */
-    public static function sweep(): int
+    public static function sweep(?int $idle = null): int
     {
         $now = time();
+        $idle ??= self::webguiIdleTimeout();
         $accounts = [];
         $byUid = [];
         foreach ((new LocalAccountWriter())->users() as $node) {
             $accounts[(string)$node->name] = $node;
             $byUid[(string)$node->uid] = $node;
         }
-        return self::destroyWhere(function (array $entry) use ($now, $accounts, $byUid) {
+        return self::destroyWhere(function (array $entry) use ($now, $accounts, $byUid, $idle) {
             if (!empty($entry['revocation_pending'])) {
-                return true;
+                return "revocation_pending";
             }
             $expires = (int)($entry['expires_at'] ?? 0);
             if ($expires > 0 && $expires <= $now) {
-                return true;
+                return 'expired';
             }
             // An account disabled or expired since the login keeps whatever it was
             // granted until it makes a request -- and a captive-portal client or a
@@ -327,29 +455,41 @@ final class SessionRegistry
 			$required = $entry['account_required'] ?? ((string)($entry['kind'] ?? self::WEBGUI) !== self::PORTAL);
 			$node = $uid !== '' ? ($byUid[$uid] ?? null) : ($accounts[$username] ?? null);
 			if ($required && $node === null) {
-				return true;
+				return "account_changed";
 			}
 			if ($node !== null) {
 				if (!LocalAccount::isUsable($node)) {
-					return true;
+					return "account_changed";
 				}
 				if ($uid !== '' && (string)$node->name !== (string)$entry['account_name']) {
-					return true; // The browser still carries the old username.
+					return "account_changed"; // The browser still carries the old username.
 				}
 				$uuid = (string)($entry['account_uuid'] ?? '');
 				if ($uuid !== '' && $uuid !== (string)($node->attributes()['uuid'] ?? '')) {
-					return true;
+					return "account_changed";
 				}
 			}
             // A portal or VPN grant has no PHP session behind it; its own deadline is
             // the only thing that retires it (see GRANT_TTL).
-            return (string)($entry['kind'] ?? self::WEBGUI) === self::WEBGUI
-                && !is_file((string)($entry['file'] ?? ''));
+            if ((string)($entry['kind'] ?? self::WEBGUI) !== self::WEBGUI) {
+                return false;
+            }
+            $file = (string)($entry['file'] ?? '');
+            if (!is_file($file)) {
+                return self::GONE;
+            }
+            // Core ends an idle session on its next request, but leaves the file to PHP's
+            // garbage collector, which runs on a fraction of requests: a browser that just
+            // went away (a closed laptop, a discarded cookie) kept its record -- listed as
+            // open on the diagnostics page and the widget -- for hours. PHP touches the
+            // file on every request, so its age is the session's idle time.
+            $mtime = @filemtime($file);
+            return $mtime !== false && $mtime < $now - $idle ? self::GONE : false;
         });
     }
 
 	/** Revokes every grant attached to this local account, including IdP username aliases. */
-	public static function destroyForAccount(\SimpleXMLElement $account): int
+	public static function destroyForAccount(\SimpleXMLElement $account, string $cause = 'account_changed'): int
 	{
 		$uid = (string)($account->uid ?? '');
 		$username = (string)($account->name ?? '');
@@ -366,9 +506,20 @@ final class SessionRegistry
 				(string)($entry['username'] ?? '') === $username
 				|| (string)($entry['account_name'] ?? '') === $username
 			);
-		});
+		}, $cause);
 	}
 
+
+    /** The WebGUI idle timeout, as core computes it (ControllerRoot). */
+    private static function webguiIdleTimeout(): int
+    {
+        try {
+            $minutes = (int)(string)(Config::getInstance()->object()->system->webgui->session_timeout ?? '');
+        } catch (\Throwable $e) {
+            $minutes = 0;
+        }
+        return $minutes > 0 ? $minutes * 60 : 14400;
+    }
 
     /**
      * End the sessions of one IdP subject -- what a back-channel logout asks for.
@@ -388,7 +539,7 @@ final class SessionRegistry
 				return false;
 			}
 			return $sub === '' || hash_equals((string)($entry['sub'] ?? ''), $sub);
-        });
+        }, 'idp_logout');
     }
 
     /**
@@ -406,6 +557,11 @@ final class SessionRegistry
                 continue;
             }
             unset($entry['file']); // a filesystem path is not diagnostics material
+            // Nor is a refresh token; when the IdP last vouched for the session is.
+            if (isset($entry['refresh'])) {
+                $entry['revalidated'] = (int)($entry['refresh']['checked'] ?? 0);
+                unset($entry['refresh']);
+            }
             $entry['kind'] = (string)($entry['kind'] ?? self::WEBGUI);
             $out[] = $entry;
         }
@@ -422,18 +578,18 @@ final class SessionRegistry
      *
      * @return int 1 when a session was ended, 0 when the handle matched nothing
      */
-    public static function destroyById(string $id): int
+    public static function destroyById(string $id, string $cause = 'administrator'): int
     {
         if (!preg_match('/^[a-f0-9]{64}$/', $id)) {
             return 0;
         }
-        return self::destroyWhere(fn(array $entry) => hash_equals((string)($entry['id'] ?? ''), $id));
+        return self::destroyWhere(fn(array $entry) => hash_equals((string)($entry['id'] ?? ''), $id), $cause);
     }
 
     /** End every session os-sso opened, whoever they belong to. */
     public static function destroyAll(): int
     {
-        return self::destroyWhere(fn(array $entry) => true);
+        return self::destroyWhere(fn(array $entry) => true, 'administrator');
     }
 
     /** @return array<string,array> record path => entry (each carrying its handle) */
@@ -444,7 +600,7 @@ final class SessionRegistry
         } catch (\RuntimeException $e) {
             // Say so: everything here degrades to "no sessions known", which reads
             // exactly like "nothing to expire" in the sweeper's output.
-            syslog(LOG_WARNING, 'os-sso: the session registry is unreachable: ' . $e->getMessage());
+            \OPNsense\SSO\Syslog::write(LOG_WARNING, 'os-sso: the session registry is unreachable: ' . $e->getMessage());
             return [];
         }
         $out = [];
@@ -456,7 +612,7 @@ final class SessionRegistry
                 $entry['id'] = basename($file, '.json');
                 $out[$file] = $entry;
             } else {
-                @unlink($file); // unreadable leftover
+                // Do not unlink a record that another writer might have replaced.
             }
         }
         return $out;

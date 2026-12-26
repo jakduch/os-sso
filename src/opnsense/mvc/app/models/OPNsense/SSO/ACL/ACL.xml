@@ -2,10 +2,14 @@
 <!--
   Privileges for the two os-sso pages and the Logout menu item. The two pages have
   privileges of their own rather than sharing page-system-usermanager's: diagnostics
-  exposes IdP endpoints and the list of open SSO sessions (read-only, but not something
-  every operator needs), and the VPN page decides how tunnels get authenticated.
+  exposes IdP endpoints and the list of open SSO sessions, and can end those sessions and
+  drop the caches, and the VPN page decides how tunnels get authenticated.
 -->
 <acl>
+    <!--
+      Which IdP lets a VPN client in, and where its browser is sent for that:
+      Privilege::ESCALATION_PRIVS counts it.
+    -->
     <page-system-sso-settings>
         <name>System: Access: SSO VPN web-auth</name>
         <patterns>
@@ -20,6 +24,40 @@
             <pattern>api/sso/diagnostics/*</pattern>
         </patterns>
     </page-system-sso-diagnostics>
+    <!--
+      Linking an IdP identity to a local account hands the account to whoever holds the
+      identity, so this is account management; Privilege::ESCALATION_PRIVS counts it.
+    -->
+    <page-system-sso-links>
+        <name>System: Access: SSO account links</name>
+        <patterns>
+            <pattern>ui/sso/links*</pattern>
+            <pattern>api/sso/links/*</pattern>
+        </patterns>
+    </page-system-sso-links>
+    <!--
+      The SSO authentication servers through the API (core has none for them). A server's
+      group mapping can make whoever it signs in an administrator, so this is as much an
+      escalation as core's page-system-authservers; Privilege::ESCALATION_PRIVS counts it.
+    -->
+    <page-system-sso-servers>
+        <name>System: Access: SSO servers (API)</name>
+        <patterns>
+            <pattern>api/sso/servers/*</pattern>
+        </patterns>
+    </page-system-sso-servers>
+    <!--
+      A user's own elevation: what they can step up with and ending it early. Grants
+      nothing by itself (a step-up still takes the provider's step-up authentication),
+      so it is NOT an escalation: give it to the group of users who may step up.
+    -->
+    <page-system-sso-elevation>
+        <name>System: Access: SSO elevation</name>
+        <patterns>
+            <pattern>ui/sso/elevation*</pattern>
+            <pattern>api/sso/elevation/*</pattern>
+        </patterns>
+    </page-system-sso-elevation>
     <!--
       Menu.xml re-points Lobby > Logout to /api/sso/logout, and the menu only shows an
       item whose url one of the user's privileges matches. Core's page-system-login-logout

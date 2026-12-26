@@ -61,6 +61,12 @@
             if (provider.create_users) { out.push({{ lang._("auto-creates users")|json_encode }}); }
             if (provider.group_sync) { out.push({{ lang._("strict group sync")|json_encode }}); }
             if (provider.deprovision) { out.push({{ lang._("deprovisions on refusal")|json_encode }}); }
+            if (provider.inactive_days > 0) {
+                out.push({{ lang._("disables accounts unused for")|json_encode }} + ' ' + provider.inactive_days + ' ' + {{ lang._("days")|json_encode }});
+            }
+            if (provider.email_domains) {
+                out.push({{ lang._("e-mail domains:")|json_encode }} + ' ' + escapeHtml(provider.email_domains));
+            }
             if (provider.scim) { out.push('<span class="text-success">' + {{ lang._("SCIM provisioning")|json_encode }} + '</span>'); }
             out.push(provider.session_lifetime > 0
                 ? {{ lang._("session lifetime:")|json_encode }} + ' ' + provider.session_lifetime + 's'
@@ -69,6 +75,51 @@
                 out.push('<span class="text-danger">' + {{ lang._("Base URL not set (derived from the request Host)")|json_encode }} + '</span>');
             }
             return out.join(' &middot; ');
+        }
+
+        // Certificates and client secrets with a date, soonest first. What has a date is
+        // what stops the logins on that day, so the colour says how close it is.
+        var credentialLabels = {
+            client_secret: {{ lang._("client secret")|json_encode }},
+            mtls_certificate: {{ lang._("mutual-TLS certificate")|json_encode }},
+            idp_certificate: {{ lang._("IdP signing certificate")|json_encode }},
+            idp_certificate_metadata: {{ lang._("IdP signing certificate (from metadata)")|json_encode }},
+            metadata_signing_certificate: {{ lang._("metadata signing certificate")|json_encode }},
+            sp_certificate: {{ lang._("SP certificate")|json_encode }},
+            signer_certificate: {{ lang._("signer certificate")|json_encode }}
+        };
+        function credentials(list) {
+            return (list || []).map(function (cred) {
+                var css = {expired: 'text-danger', expiring: 'text-warning', replaced: 'text-muted'}[cred.state] || 'text-success';
+                var when = cred.state === 'expired'
+                    ? {{ lang._("expired on")|json_encode }}
+                    : (cred.state === 'replaced' ? {{ lang._("being replaced, ends")|json_encode }} : {{ lang._("expires")|json_encode }});
+                return '<div class="small ' + css + '"><i class="fa fa-certificate"></i> '
+                    + escapeHtml(credentialLabels[cred.credential] || cred.credential)
+                    + (cred.subject ? ' <code>' + escapeHtml(cred.subject) + '</code>' : '')
+                    + ' &middot; ' + escapeHtml(when) + ' ' + escapeHtml(new Date(cred.expires_at * 1000).toLocaleDateString())
+                    + (cred.state === 'expired' ? '' : ' (' + escapeHtml(String(cred.days_left)) + ' ' + {{ lang._("days")|json_encode }} + ')')
+                    + '</div>';
+            }).join('');
+        }
+
+        // What the scheduled probe (every 10 minutes) last found: the Test button asks
+        // now, this says whether the IdP has been answering meanwhile.
+        function health(h) {
+            if (!h) {
+                return '';
+            }
+            var checked = new Date(h.checked * 1000).toLocaleString();
+            if (h.state === 'up') {
+                return '<div class="small text-success"><i class="fa fa-heartbeat"></i> '
+                    + {{ lang._("IdP answering, last checked")|json_encode }} + ' ' + escapeHtml(checked) + '</div>';
+            }
+            var css = h.state === 'down' ? 'text-danger' : 'text-warning';
+            var what = h.state === 'down'
+                ? {{ lang._("IdP unreachable since")|json_encode }} + ' ' + escapeHtml(new Date(h.since * 1000).toLocaleString())
+                : {{ lang._("IdP did not answer the last check")|json_encode }} + ' (' + escapeHtml(checked) + ')';
+            return '<div class="small ' + css + '"><i class="fa fa-heartbeat"></i> ' + what
+                + (h.error ? ' &middot; <code>' + escapeHtml(h.error) + '</code>' : '') + '</div>';
         }
 
         function renderProviders(data) {
@@ -80,6 +131,29 @@
             if (data.shared_uids && data.shared_uids.length > 0) {
                 $('#shared-uids').show();
             }
+            var $overlaps = $('#domain-overlaps').hide().find('ul').empty();
+            (data.domain_overlaps || []).forEach(function (entry) {
+                $overlaps.append('<li><code>' + escapeHtml(entry.domain) + '</code>: '
+                    + entry.providers.map(escapeHtml).join(', ') + '</li>');
+            });
+            if (data.domain_overlaps && data.domain_overlaps.length > 0) {
+                $('#domain-overlaps').show();
+            }
+            var $standing = $('#standing-elevated').hide().find('ul').empty();
+            (data.standing_elevated || []).forEach(function (entry) {
+                $standing.append('<li><code>' + escapeHtml(entry.group) + '</code>: '
+                    + entry.accounts.map(escapeHtml).join(', ') + '</li>');
+            });
+            if (data.standing_elevated && data.standing_elevated.length > 0) {
+                $('#standing-elevated').show();
+            }
+            var $unbounded = $('#unbounded-exchanges').hide().find('ul').empty();
+            (data.unbounded_exchanges || []).forEach(function (name) {
+                $unbounded.append('<li><code>' + escapeHtml(name) + '</code></li>');
+            });
+            if (data.unbounded_exchanges && data.unbounded_exchanges.length > 0) {
+                $('#unbounded-exchanges').show();
+            }
             var $body = $('#providers-body').empty();
             if (!data.providers || data.providers.length === 0) {
                 $body.append('<tr><td colspan="4"><em>' + {{ lang._("No SSO authentication server is configured yet.")|json_encode }} + '</em></td></tr>');
@@ -90,7 +164,8 @@
                     '<tr>'
                     + '<td><strong>' + escapeHtml(provider.name) + '</strong></td>'
                     + '<td>' + escapeHtml(provider.type.toUpperCase()) + '</td>'
-                    + '<td>' + urlRows(provider.urls) + '<div class="small">' + flags(provider) + '</div></td>'
+                    + '<td>' + urlRows(provider.urls) + '<div class="small">' + flags(provider) + '</div>'
+                    + health(provider.health) + credentials(provider.credentials) + '</td>'
                     + '<td>'
                     + '<button class="btn btn-xs btn-default check-btn" data-provider="'
                     + escapeHtml(provider.name) + '">' + {{ lang._("Test")|json_encode }} + '</button>'
@@ -216,6 +291,24 @@
         <div id="shared-uids" class="alert alert-danger" style="margin: 0 1em 1em; display: none;">
             <strong>{{ lang._('Local accounts share a uid.') }}</strong>
             {{ lang._('Accounts on the same uid share their group memberships, so each holds the privileges of the other. SSO logins and SCIM refuse these accounts until each has a uid of its own: review their groups, then delete and recreate the account that should not have that uid.') }}
+            <ul style="margin: 0.5em 0 0;"></ul>
+        </div>
+
+        <div id="standing-elevated" class="alert alert-warning" style="margin: 0 1em 1em; display: none;">
+            <strong>{{ lang._('SSO accounts are in an elevated group for good.') }}</strong>
+            {{ lang._('These memberships came from no step-up, so nothing ends them and no step-up is needed to use them: given by hand, or granted before os-sso kept a record. Remove those that should only be held after a step-up.') }}
+            <ul style="margin: 0.5em 0 0;"></ul>
+        </div>
+
+        <div id="unbounded-exchanges" class="alert alert-warning" style="margin: 0 1em 1em; display: none;">
+            <strong>{{ lang._('A token can be traded for an API key until it expires.') }}</strong>
+            {{ lang._('These servers have API token exchange on with neither a maximum token age nor single-use tokens, so a stolen token works from any address for as long as it is valid. Set the one that suits how the tokens are issued.') }}
+            <ul style="margin: 0.5em 0 0;"></ul>
+        </div>
+
+        <div id="domain-overlaps" class="alert alert-warning" style="margin: 0 1em 1em; display: none;">
+            <strong>{{ lang._('An e-mail domain is listed by several providers.') }}</strong>
+            {{ lang._('The e-mail box sends an address to one provider only: the most specific listing, then the server configured first. Keep each domain on one provider per door.') }}
             <ul style="margin: 0.5em 0 0;"></ul>
         </div>
 

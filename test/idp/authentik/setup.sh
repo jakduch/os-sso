@@ -7,7 +7,7 @@ TOK=$(grep AUTHENTIK_BOOTSTRAP_TOKEN .env | cut -d= -f2-)
 # The SP base URL the browser (and therefore the IdP) uses -- overridable because the
 # lab's forwarded WebGUI port is (see test/Vagrantfile SSO_GUI_PORT). os-sso gives
 # every SAML server its own SP identity, hence ?provider=<auth server name>.
-SP_BASE="${SP_BASE:-https://localhost:8443}"
+SP_BASE="${SP_BASE:-https://192.168.60.10}"
 SAML_PROVIDER="${SAML_PROVIDER:-authentik-saml}"
 SP_Q="?provider=$SAML_PROVIDER"
 API=http://localhost:9000/api/v3
@@ -37,13 +37,24 @@ OIDC_PROV=$(curl -s -H "$H" "$API/providers/oauth2/?name=opnsense-oidc" | jq -r 
 [ -z "$OIDC_PROV" ] && OIDC_PROV=$(curl -s -H "$H" -H "$CT" -X POST "$API/providers/oauth2/" -d "{
   \"name\":\"opnsense-oidc\",\"authorization_flow\":\"$AUTHZ\",\"invalidation_flow\":\"$INVAL\",
   \"client_type\":\"confidential\",\"signing_key\":\"$SIGN\",\"include_claims_in_id_token\":true,
-  \"sub_mode\":\"user_username\",\"grant_types\":[\"authorization_code\",\"refresh_token\"],
+  \"sub_mode\":\"user_username\",\"grant_types\":[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\"],
   \"redirect_uris\":[{\"matching_mode\":\"strict\",\"url\":\"$SP_BASE/api/sso/oidc/callback\"}],
   \"property_mappings\":$SCOPES}" | jq -r '.pk')
 # Re-apply the redirect URI every run so a changed SP_BASE takes effect on a lab that
 # was already set up (the provider is only created once).
+# The device grant too (OpenVPN clients without a browser): Authentik refuses the
+# device endpoint with invalid_client unless the provider lists it.
 curl -s -H "$H" -H "$CT" -X PATCH "$API/providers/oauth2/$OIDC_PROV/" \
-  -d "{\"redirect_uris\":[{\"matching_mode\":\"strict\",\"url\":\"$SP_BASE/api/sso/oidc/callback\"}]}" >/dev/null
+  -d "{\"redirect_uris\":[{\"matching_mode\":\"strict\",\"url\":\"$SP_BASE/api/sso/oidc/callback\"}],
+       \"grant_types\":[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:device_code\"]}" >/dev/null
+# ... and a flow to type the code into, which the brand has none of out of the box.
+DEVFLOW=$(curl -s -H "$H" "$API/flows/instances/?slug=lab-device-code" | jq -r '.results[0].pk // empty')
+[ -z "$DEVFLOW" ] && DEVFLOW=$(curl -s -H "$H" -H "$CT" -X POST "$API/flows/instances/" -d '{
+  "name":"Device code","slug":"lab-device-code","title":"Enter your device code",
+  "designation":"stage_configuration","authentication":"require_authenticated"}' | jq -r '.pk')
+BRAND=$(curl -s -H "$H" "$API/core/brands/?default=true" | jq -r '.results[0].brand_uuid // empty')
+[ -n "$BRAND" ] && curl -s -H "$H" -H "$CT" -X PATCH "$API/core/brands/$BRAND/" \
+  -d "{\"flow_device_code\":\"$DEVFLOW\"}" >/dev/null
 OIDC_CID=$(curl -s -H "$H" "$API/providers/oauth2/$OIDC_PROV/" | jq -r '.client_id')
 OIDC_SEC=$(curl -s -H "$H" "$API/providers/oauth2/$OIDC_PROV/" | jq -r '.client_secret')
 # Point the application at the provider whether it was just created or reused.

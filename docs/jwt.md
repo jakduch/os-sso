@@ -14,9 +14,13 @@ Access).
    header from untrusted clients.
 3. Point the proxy at `https://<opnsense>/api/sso/jwt/login?provider=<name>` and have it
    inject the token in the configured header (default `X-Auth-Request-Jwt`, or
-   `Authorization: Bearer`).
+   `Authorization`, with or without `Bearer `). Only that header is read: a token in
+   `Authorization` is ignored unless `Authorization` is the configured header, so a
+   route where the proxy does not inject its header cannot be logged into with a token
+   the client brought itself.
 
-Only asymmetric algorithms (`RS256`/`ES256`/…) are accepted; `exp`/`nbf` are enforced,
+Only asymmetric algorithms (`RS256`/`ES256`/`EdDSA`/…) are accepted - RSA-PSS (`PS256`)
+is not, as nothing shipped with the plugin can verify it; `exp`/`nbf` are enforced,
 with the **Clock skew tolerance** (default 60 s, at most 300 s) for a proxy whose clock
 drifts from the firewall's.
 
@@ -44,6 +48,12 @@ tokens:
 
 PS256 verification is included through the locked `phpseclib/phpseclib` dependency.
 Source allowlists reject malformed CIDR prefixes instead of treating them as `/0`.
+
+Set at least one of them on a server with **API token exchange**. That endpoint takes a
+token from any address, so a stolen one can be traded for an API key until it expires.
+**Single-use tokens** suits a CI that mints a token per job (GitHub Actions, GitLab); a
+Kubernetes service account token is reused for its whole life, so bound its age instead.
+*SSO Diagnostics* lists the servers that have neither.
 
 ## Token types
 
